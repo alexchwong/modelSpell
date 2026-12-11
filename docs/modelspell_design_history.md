@@ -290,11 +290,10 @@ Decisions recorded during implementation, within that spec:
 - *Endpoints.* Authorization and token endpoints are the documented constants; discovery supplies
   only `jwks_uri` and `revocation_endpoint`, accepted only on `https://auth.openai.com`. ID tokens:
   RS256 only, RSA keys of at least 2048 bits from that JWKS, 5-second leeway.
-- *Secure storage* is the keyring Secret Service backend instantiated directly (never
-  `keyring.get_keyring()`), and a lock probe through `secretstorage` runs before every operation so
-  that modelSpell never triggers an unlock prompt or creates a collection. D-Bus calls themselves are
-  not interruptible, so sign-out's bound covers lock acquisition and the lock probe, not a hung
-  D-Bus call.
+- *Secure storage* uses the qualified Secret Service backend's item attributes. The SecretStorage
+  operations refuse locked collections and prompt responses. D-Bus authentication and method
+  replies share the sign-out deadline. Sign-out verifies local deletion separately from remote
+  revocation.
 - *Generations.* Each successful sign-in commits a new generation in metadata after its secret
   record; sign-out commits `invalidated_through` before deleting. A profile handle is (manager,
   registration, generation); the replay binding is an HMAC under a per-manager random key, so it

@@ -125,7 +125,7 @@ def _parse_error_body(body: str) -> tuple[str | None, str | None, str | None]:
 def request_error(call, message: str, *, status: int | None, code: str | None, param: str | None,
                   request_id: str | None, body: Any = None, partial: Any = None, reason: str | None = None):
     """The classified error for a refused or failed plan request, built through Call.error (redacted)."""
-    if code in _AUTH_CODES or (reason is None and code is None and status == 401):
+    if code in _AUTH_CODES or (reason is None and status == 401):
         reason = _AUTH_CODES.get(code, reason or "unauthorized")
         return call.error(ChatGPTAuthError, message, status=status, reason=reason, code=code, param=param,
                           request_id=request_id)
@@ -277,6 +277,8 @@ def _read(events, acc: Acc, call, response, on_item=None) -> tuple[Mapping, _Par
             elif on_item is not None:
                 on_item(etype, doc)
             nested = doc.get("response")
+            if etype in _TERMINAL and not isinstance(nested, dict):
+                raise _bad(call, "terminal event has no response object")
             if isinstance(nested, dict):
                 if id_or_none(nested.get("id")):
                     acc.meta["response_id"] = nested["id"]
@@ -290,10 +292,15 @@ def _read(events, acc: Acc, call, response, on_item=None) -> tuple[Mapping, _Par
                         raise _stream_failure(call, nested, etype, acc, request_id)
                     if str(nested.get("status") or "").strip().lower() != "completed":
                         raise _bad(call, f"{etype} carries status {nested.get('status')!r}")
+                    output = nested.get("output")
+                    if not isinstance(output, list) or any(not isinstance(item, dict) for item in output):
+                        raise _bad(call, "completed response has an invalid output list")
                     return nested, parts, raw_usage
     except (RequestTimeout, ResponseFormatError, ChatGPTRequestError, ChatGPTAuthError):
         raise
     except BackendError as exc:  # transport failure mid-stream: an interrupted generation
+        if exc is acc.callback_error:
+            raise
         raise request_error(call, f"ChatGPT plan stream interrupted for {call.model!r}: {exc}", status=None,
                             code=None, param=None, request_id=request_id, partial=_partial(acc, "interrupted"),
                             reason="interrupted") from None
@@ -334,6 +341,8 @@ def parse_tool_stream(events, acc: Acc, call, response, tool_names: frozenset[st
             if etype.endswith(".done"):
                 done_items[index] = item
             if item.get("type") == "function_call":
+                if "namespace" in item and item["namespace"] != NAMESPACE:
+                    raise _bad(call, "streamed call has an unexpected namespace")
                 acc.admit()
                 entry = _track(call, streamed, index, item.get("id"))
                 entry["done" if etype.endswith(".done") else "added"] = item
@@ -356,7 +365,7 @@ def parse_tool_stream(events, acc: Acc, call, response, tool_names: frozenset[st
         if not isinstance(item, dict) or item.get("type") != "function_call":
             continue
         namespace = item.get("namespace")
-        if namespace is not None and namespace != NAMESPACE:
+        if "namespace" in item and namespace != NAMESPACE:
             raise _bad(call, f"output[{i}] names namespace {_safe(namespace)!r}, not {NAMESPACE!r}")
         if item["name"] not in tool_names:
             raise _bad(call, f"output[{i}] calls a function that was not offered")

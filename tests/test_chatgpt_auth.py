@@ -532,12 +532,6 @@ def test_temporary_and_terminal_refresh_failures(chatgpt_fake, accounts, fake_ke
     endpoint = Endpoint(kind="chatgpt_plan", profile=plan_profile)
     _expire(fake_keyring, accounts, plan_profile)
     before = _record(fake_keyring, accounts, plan_profile)
-    chatgpt_fake.refresh_override = lambda form: (503, {"error": "temporarily_unavailable"})
-    with pytest.raises(ChatGPTAuthError) as info:
-        complete(endpoint, "gpt-test", "hi")
-    assert info.value.reason == "renewal_temporarily_unavailable"
-    assert _record(fake_keyring, accounts, plan_profile) == before  # credentials retained, flag cleared
-
     real = _plan._resolve_url
     monkeypatch.setattr(_plan, "_resolve_url", lambda url: "http://127.0.0.1:9/x" if "oauth/token" in url else real(url))
     with pytest.raises(ChatGPTAuthError) as info:
@@ -873,7 +867,7 @@ def test_example_exercise_runs_against_fake(chatgpt_fake, fake_keyring, tmp_path
     chatgpt_fake.responses = [F.text_events(), F.call_events(arguments='{"item":"item-007"}'),
                               F.text_events('{"item":"item-007","colour":"blue"}'), F.text_events("Hi there."),
                               F.text_events("One two three.")]
-    monkeypatch.setattr(sys, "argv", ["chatgpt_plan.py", "--state-dir", str(tmp_path / "trial"), "--sign-out"])
+    monkeypatch.setattr(sys, "argv", ["chatgpt_plan.py", "--state-dir", str(tmp_path / "trial"), "--model", "gpt-test", "--sign-out"])
     assert example.main() == 0
     lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
     steps = {line["step"]: line for line in lines}
@@ -894,3 +888,131 @@ def test_close_shuts_listeners_and_refuses_new_attempts(chatgpt_fake, accounts):
         accounts.start_sign_in()
     assert info.value.reason == "manager_closed"
     assert redirect.startswith("http://127.0.0.1:")
+
+
+def test_received_attempt_expires_before_exchange(chatgpt_fake, accounts, monkeypatch):
+    from modelspell import chatgpt
+
+    attempt = accounts.start_sign_in()
+    chatgpt_fake.browser(attempt)
+    monkeypatch.setattr(attempt, "_expires", time.monotonic() - 1)
+    before = len(_token_posts(chatgpt_fake, "authorization_code"))
+    with pytest.raises(chatgpt.ChatGPTAuthError, match="expired"):
+        attempt.wait()
+    assert len(_token_posts(chatgpt_fake, "authorization_code")) == before
+
+
+def test_pending_reauthorization_cannot_commit_after_sign_out(chatgpt_fake, accounts, plan_profile):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    attempt = accounts.start_sign_in(profile=plan_profile)
+    chatgpt_fake.browser(attempt)
+    assert accounts.sign_out(plan_profile).local_cleared
+    with pytest.raises(ChatGPTAuthError):
+        attempt.wait()
+    assert accounts.status(accounts.list_profiles()[0]).credential_state == "signed_out"
+
+
+def test_503_after_rotation_never_restores_previous_token(chatgpt_fake, accounts, fake_keyring,
+                                                         plan_profile, monkeypatch):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    _expire(fake_keyring, accounts, plan_profile)
+    token_handler = chatgpt_fake._token
+
+    def response_after_rotation(form):
+        status, body = token_handler(form)
+        if form.get("grant_type") == "refresh_token" and status == 200:
+            return 503, {"error": "server_error"}
+        return status, body
+
+    monkeypatch.setattr(chatgpt_fake, "_token", response_after_rotation)
+    endpoint = Endpoint("chatgpt_plan", profile=plan_profile)
+    for _ in range(2):
+        with pytest.raises(ChatGPTAuthError) as info:
+            list_models(endpoint)
+        assert info.value.reason == "renewal_uncertain"
+    assert len(_token_posts(chatgpt_fake, "refresh_token")) == 1
+
+
+def test_nonrenewable_grant_usable_until_expiry(chatgpt_fake, accounts, fake_keyring):
+    fake = _fakes()
+    chatgpt_fake.expires_in = 60
+    scopes = tuple(scope for scope in fake.FULL_SCOPE if scope != "offline_access")
+    profile = fake.sign_in(chatgpt_fake, accounts, scope=scopes)
+    assert accounts.status(profile).plan_access_granted
+    assert not accounts.status(profile).renewable
+    assert list_models(Endpoint("chatgpt_plan", profile=profile))
+    _expire(fake_keyring, accounts, profile)
+    assert accounts.status(profile).credential_state == "reauthorization_required"
+
+
+def test_sign_out_clears_storage_even_when_revocation_transport_times_out(accounts, fake_keyring,
+                                                                             plan_profile, monkeypatch):
+    from modelspell import chatgpt
+
+    post_form = chatgpt._post_form
+
+    def failed_revocation(url, *args, **kwargs):
+        if url.endswith("/oauth/revoke"):
+            raise TimeoutError("synthetic revocation timeout")
+        return post_form(url, *args, **kwargs)
+
+    monkeypatch.setattr(chatgpt, "_post_form", failed_revocation)
+    result = accounts.sign_out(plan_profile)
+    assert result.local_cleared and result.restart_safe and not result.remote_confirmed
+    assert not fake_keyring.records()
+
+
+def test_close_cannot_restore_session_secrets_after_refresh(chatgpt_fake, tmp_path, monkeypatch):
+    from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError
+
+    with ChatGPTAccounts("Audit session", state_dir=tmp_path / "session", storage="session") as session:
+        profile = _fakes().sign_in(chatgpt_fake, session)
+        record = session._store.get(profile.id)
+        session._store.put(profile.id, dict(record, expires_at=time.time() - 10))
+        entered, resume = threading.Event(), threading.Event()
+        token_handler = chatgpt_fake._token
+        errors = []
+
+        def held_refresh(form):
+            entered.set()
+            assert resume.wait(5)
+            return token_handler(form)
+
+        def dispatch():
+            try:
+                complete(Endpoint("chatgpt_plan", profile=profile), "gpt-test", "hi")
+            except (ChatGPTAuthError, Cancelled) as error:
+                errors.append(error)
+
+        monkeypatch.setattr(chatgpt_fake, "_token", held_refresh)
+        worker = threading.Thread(target=dispatch)
+        worker.start()
+        try:
+            assert entered.wait(5)
+            session.close()
+        finally:
+            resume.set()
+            worker.join(5)
+        assert errors and session._store.get(profile.id) is None
+        assert not _inference_posts(chatgpt_fake)
+
+
+def test_failed_sign_out_requires_cleanup_even_when_metadata_recovers(chatgpt_fake, accounts, fake_keyring,
+                                                                          plan_profile, monkeypatch):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    fake_keyring.fail_delete = True
+    with monkeypatch.context() as fault:
+        def failed_write(meta):
+            raise OSError("synthetic metadata write failure")
+
+        fault.setattr(accounts, "_write_meta", failed_write)
+        outcome = accounts.sign_out(plan_profile)
+    assert not outcome.local_cleared and not outcome.restart_safe
+    attempt = accounts.start_sign_in(profile=plan_profile)
+    chatgpt_fake.browser(attempt)
+    with pytest.raises(ChatGPTAuthError) as info:
+        attempt.wait()
+    assert info.value.reason == "incomplete_sign_out"

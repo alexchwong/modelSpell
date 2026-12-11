@@ -67,11 +67,14 @@ def _plan_models(endpoint: Endpoint, timeout: float) -> list[ModelInfo]:
         if not isinstance(row, dict) or not isinstance(row.get("slug"), str) or not row["slug"] \
                 or not isinstance(row.get("visibility"), str):
             continue
+        name = _str(row.get("display_name"))
+        if row["visibility"] == "list" and not name:
+            continue
         valid += 1
         if row["visibility"] != "list" or row["slug"] in seen:
             continue
         seen.add(row["slug"])
-        out.append(_model(row["slug"], row, name=_str(row.get("display_name"))))
+        out.append(_model(row["slug"], row, name=name))
     if rows and not valid:
         raise call.error(ResponseFormatError, "unexpected ChatGPT model catalog: no valid model rows", status=200)
     return out  # service order; no sorting, prices or capability guesses

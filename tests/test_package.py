@@ -153,7 +153,7 @@ def test_k4_concurrency():
 # 0.4.2: the one documented optional module and the only third-party packages it may load,
 # and only inside functions (never at import).
 OPTIONAL_MODULE = ROOT / "modelspell" / "chatgpt.py"
-OPTIONAL_PACKAGES = {"jwt", "oauthlib", "keyring", "secretstorage"}
+OPTIONAL_PACKAGES = {"jwt", "oauthlib", "keyring", "secretstorage", "jeepney"}
 
 
 def test_k5_stdlib_only_and_no_urlopen():
@@ -179,7 +179,7 @@ def test_k5_optional_dependencies_only_in_the_extra():
     assert re.search(r"^dependencies = \[\]$", text, re.M)
     extra = re.search(r"^chatgpt = \[(.*)\]$", text, re.M).group(1)
     names = {re.split(r"[\[<>=]", item)[0] for item in re.findall(r'"([^"]+)"', extra)}
-    assert names == {"oauthlib", "PyJWT", "keyring"}
+    assert names == {"oauthlib", "PyJWT", "keyring", "jeepney"}
 
 
 def test_k1_public_chatgpt_submodule():
@@ -193,7 +193,7 @@ def test_k1_public_chatgpt_submodule():
         "local_cleared", "restart_safe", "remote_confirmed", "reason"]
     assert [f.name for f in dataclasses.fields(chatgpt.ChatGPTStatus)] == [
         "profile_id", "label", "signed_in", "plan_access_granted", "credential_state", "storage", "email", "name",
-        "sign_out_restart_safe", "last_turn_at", "last_turn_model"]
+        "sign_out_restart_safe", "last_turn_at", "last_turn_model", "renewable"]
     assert "chatgpt" not in modelspell.__all__ and not hasattr(modelspell, "ChatGPTAccounts")
 
 

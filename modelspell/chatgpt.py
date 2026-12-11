@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from . import _http, _plan
-from ._cancel import CancelHandle, _Watch
+from ._cancel import CancelHandle, _Stop, _Watch
 from ._plan import ISSUER, USAGE_SETTINGS_URL, ChatGPTAuthError, ChatGPTProfile, ChatGPTRequestError
 from .errors import Cancelled, ConfigError, ModelSpellError
 
@@ -77,37 +77,53 @@ def _deps():
 
 
 def _open_secret_service() -> Any:
-    """The Linux Secret Service keyring backend, or None when it is unavailable. Never another backend."""
+    """Select only the Linux Secret Service backend."""
     try:
         from keyring.backends import SecretService
+        import secretstorage
     except ImportError:
         return None
     try:
-        SecretService.Keyring.priority  # raises when secretstorage or the D-Bus service is unavailable
+        with _secret_connection(time.monotonic() + 2) as connection:
+            if secretstorage.check_service_availability(connection):
+                return SecretService.Keyring()
     except Exception:
-        return None
-    return SecretService.Keyring()
+        pass
+    return None
 
 
 def _qualified(backend: Any) -> bool:
-    """Only the Secret Service backend qualifies; plaintext, null, fallback and third-party ones do not."""
-    try:
-        from keyring.backends import SecretService
-    except ImportError:
-        return False
+    from keyring.backends import SecretService
     return type(backend) is SecretService.Keyring
 
 
-def _secret_service_locked(backend: Any) -> bool:
-    """True when the default collection is locked, missing or unreachable. Never unlocks or creates it."""
-    try:
-        from contextlib import closing
+def _remaining(deadline: float) -> float:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("operation deadline exceeded")
+    return remaining
 
+
+@contextmanager
+def _secret_connection(deadline: float):
+    from jeepney.io.blocking import DBusConnection, get_bus, prep_socket
+
+    class BoundedConnection(DBusConnection):
+        def send_and_get_reply(self, message, *, timeout=None):
+            budget = _remaining(deadline)
+            self.sock.settimeout(budget)
+            return super().send_and_get_reply(message, timeout=budget)
+
+    with prep_socket(get_bus("SESSION"), timeout=_remaining(deadline)) as sock:
+        with BoundedConnection(sock) as connection:
+            yield connection
+
+
+def _secret_service_locked(backend: Any) -> bool:
+    try:
         import secretstorage
-        with closing(secretstorage.dbus_init()) as connection:
-            if not secretstorage.check_service_availability(connection):
-                return True
-            return bool(secretstorage.Collection(connection).is_locked())
+        with _secret_connection(time.monotonic() + 2) as connection:
+            return secretstorage.Collection(connection).is_locked()
     except Exception:
         return True
 
@@ -119,15 +135,23 @@ def _auth_error(message: str, reason: str, **kw: Any) -> ChatGPTAuthError:
 # --- authorization-server HTTP (no redirects, TLS verified, redacted) --------------------------------
 
 def _auth_call(url: str, timeout: float, secret_values=()) -> _http.Call:
+    values = tuple(s for s in secret_values if isinstance(s, str) and s)
+    encoded = tuple(urllib.parse.quote_plus(s) for s in values)
     return _http.Call(url=_plan._resolve_url(url), key=None, timeout=timeout, route="chatgpt_auth",
-                      secrets=tuple(s for s in secret_values if isinstance(s, str) and s))
+                      secrets=values + encoded)
 
 
-def _post_form(url: str, fields: dict, timeout: float, secret_values=(), expect_json: bool = True) -> Any:
+def _post_form(url: str, fields: dict, timeout: float, secret_values=(), expect_json: bool = True,
+               *, deadline: float | None = None) -> Any:
     """POST a form. Errors carry `_auth_sent`: False only when no byte of the request was written."""
-    call = _auth_call(url, timeout, (*secret_values, *fields.values()))
+    sensitive_fields = ("code", "code_verifier", "id_token_hint", "refresh_token", "token")
+    call = _auth_call(url, timeout, (*secret_values, *(fields.get(name) for name in sensitive_fields)))
     data = urllib.parse.urlencode(fields).encode("ascii")
-    watch = _Watch(None)
+    with _auth_watch(deadline) as watch:
+        return _send_form(call, data, watch, expect_json)
+
+
+def _send_form(call, data, watch, expect_json):
     try:
         with watch:
             response = _http._request(call, {"Content-Type": "application/x-www-form-urlencoded",
@@ -135,7 +159,6 @@ def _post_form(url: str, fields: dict, timeout: float, secret_values=(), expect_
             try:
                 if expect_json:
                     return _http.read_json(call, response, watch=watch)
-                response.read(65536)
                 return response.status
             finally:
                 response.close()
@@ -144,8 +167,33 @@ def _post_form(url: str, fields: dict, timeout: float, secret_values=(), expect_
         raise
 
 
-def _get_json(url: str, timeout: float) -> Any:
-    return _http.get_json(_auth_call(url, timeout), None)
+@contextmanager
+def _auth_watch(deadline: float | None):
+    if deadline is None:
+        yield _Watch(None)
+        return
+    cancel = CancelHandle()
+    timer = threading.Timer(_remaining(deadline), cancel.cancel)
+    timer.daemon = True
+    timer.start()
+    try:
+        yield _Watch(cancel)
+    except _Stop:
+        raise TimeoutError("authorization deadline exceeded") from None
+    finally:
+        timer.cancel()
+
+
+def _get_json(url: str, timeout: float, deadline: float | None = None) -> Any:
+    call = _auth_call(url, timeout)
+    if deadline is None:
+        return _http.get_json(call, None)
+    with _auth_watch(deadline) as watch, watch:
+        response = _http._request(call, {"Accept": "application/json"}, None, None, watch)
+        try:
+            return _http.read_json(call, response, dict_only=False, watch=watch)
+        finally:
+            response.close()
 
 
 def _same_origin(url: Any) -> bool:
@@ -229,6 +277,7 @@ class ChatGPTStatus:
     sign_out_restart_safe: bool | None = None
     last_turn_at: float | None = None
     last_turn_model: str | None = None
+    renewable: bool = False
 
 
 @dataclass(frozen=True)
@@ -258,14 +307,14 @@ class _SessionStore:
     def check(self) -> None:
         pass
 
-    def get(self, pid: str) -> dict | None:
+    def get(self, pid: str, *, deadline: float | None = None) -> dict | None:
         record = self._records.get(pid)
         return dict(record) if record is not None else None
 
     def put(self, pid: str, record: dict) -> None:
         self._records[pid] = dict(record)
 
-    def delete(self, pid: str) -> None:
+    def delete(self, pid: str, *, deadline: float | None = None) -> None:
         self._records.pop(pid, None)
 
     def clear(self) -> None:
@@ -283,12 +332,64 @@ class _SecureStore:
         if _secret_service_locked(self._backend):
             raise _StorageError("the Secret Service collection is locked or unavailable")
 
-    def get(self, pid: str) -> dict | None:
-        self.check()
+    def _operation(self, action: str, pid: str, *, value: str | None = None,
+                   deadline: float | None = None):
+        # Test backends implement the keyring interface. The qualified real backend uses
+        # the same item attributes through SecretStorage without the keyring unlock prompt.
+        from keyring.backends import SecretService
+        from keyring.errors import PasswordDeleteError
+
+        deadline = deadline if deadline is not None else time.monotonic() + _AUTH_TIMEOUT
         try:
-            raw = self._backend.get_password(self._service, pid)
+            _remaining(deadline)
+            if type(self._backend) is SecretService.Keyring:
+                return self._secret_item(action, pid, value, deadline)
+            self.check()
+            if action == "get":
+                return self._backend.get_password(self._service, pid)
+            if action == "put":
+                return self._backend.set_password(self._service, pid, value)
+            return self._backend.delete_password(self._service, pid)
+        except PasswordDeleteError:
+            if action != "delete":
+                raise _StorageError("secure storage operation failed") from None
         except Exception:
-            raise _StorageError("secure storage read failed") from None
+            raise _StorageError("secure storage operation failed") from None
+
+    def _secret_item(self, action: str, pid: str, value: str | None, deadline: float):
+        from secretstorage import Collection
+        from secretstorage.defines import SS_PREFIX
+        from secretstorage.util import format_secret, open_session
+
+        query = self._backend._query(self._service, pid)
+        with _secret_connection(deadline) as connection:
+            collection = Collection(connection)
+            collection.ensure_not_locked()
+            item = next(collection.search_items(query), None)
+            if action == "get":
+                return item.get_secret().decode("utf-8") if item is not None else None
+            if item is not None:
+                item.ensure_not_locked()
+                if action == "put":
+                    item.set_secret(value.encode("utf-8"))
+                else:
+                    prompt, = item._item.call("Delete", "")
+                    if prompt != "/":
+                        raise _StorageError("credential deletion requires interaction")
+            elif action == "put":
+                attributes = self._backend._query(self._service, pid, application=self._backend.appid)
+                properties = {
+                    SS_PREFIX + "Item.Label": ("s", f"modelSpell ChatGPT credential for {pid}"),
+                    SS_PREFIX + "Item.Attributes": ("a{ss}", attributes),
+                }
+                secret = format_secret(open_session(connection), value.encode("utf-8"), "text/plain")
+                path, prompt = collection._collection.call("CreateItem", "a{sv}(oayays)b",
+                                                           properties, secret, True)
+                if path == "/" or prompt != "/":
+                    raise _StorageError("credential creation requires interaction")
+
+    def get(self, pid: str, *, deadline: float | None = None) -> dict | None:
+        raw = self._operation("get", pid, deadline=deadline)
         if raw is None:
             return None
         try:
@@ -298,24 +399,10 @@ class _SecureStore:
         return record if isinstance(record, dict) else {"schema": None}
 
     def put(self, pid: str, record: dict) -> None:
-        self.check()
-        try:
-            self._backend.set_password(self._service, pid, json.dumps(record))
-        except Exception:
-            raise _StorageError("secure storage write failed") from None
+        self._operation("put", pid, value=json.dumps(record))
 
-    def delete(self, pid: str) -> None:
-        self.check()
-        try:
-            from keyring.errors import PasswordDeleteError
-        except ImportError:
-            raise _StorageError("keyring is not installed") from None
-        try:
-            self._backend.delete_password(self._service, pid)
-        except PasswordDeleteError:
-            pass  # already absent; verified by the caller's get()
-        except Exception:
-            raise _StorageError("secure storage delete failed") from None
+    def delete(self, pid: str, *, deadline: float | None = None) -> None:
+        self._operation("delete", pid, deadline=deadline)
 
     def clear(self) -> None:
         pass
@@ -346,7 +433,8 @@ def _read_json_file(path: Path) -> Any:
     fd = os.open(path, flags)
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or (hasattr(os, "getuid") and info.st_uid != os.getuid()):
+        if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
             raise ConfigError(f"{path} is not a private regular file")
         return json.load(handle)
 
@@ -366,14 +454,9 @@ def _atomic_write(path: Path, value: Any) -> None:
         except OSError:
             pass
         raise
-    try:
-        dir_fd = os.open(path.parent, os.O_RDONLY)
-    except OSError:
-        return
+    dir_fd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(dir_fd)
-    except OSError:
-        pass
     finally:
         os.close(dir_fd)
 
@@ -391,11 +474,14 @@ class SignInAttempt:
 
     @classmethod
     def _make(cls, manager: "ChatGPTAccounts", profile_id: str | None, label: str, client_id: str,
-              reconsent: bool, id_token_hint: str | None) -> "SignInAttempt":
+              reconsent: bool, id_token_hint: str | None, *, baseline: tuple[int, int] = (0, 0),
+              was_fenced: bool = False) -> "SignInAttempt":
         _, WebApplicationClient = _deps()
         self = object.__new__(cls)
         self._manager, self._profile_id, self._label, self._client_id = manager, profile_id, label, client_id
         self._new = profile_id is None
+        self._baseline = baseline
+        self._was_fenced = was_fenced
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._state = "pending"
@@ -474,11 +560,16 @@ class SignInAttempt:
 
     def _close(self) -> None:
         self._timer.cancel()
+        self._close_listener()
+        if not self._waiting:
+            self._clear_secrets()
         with self._manager._lock:
             self._manager._attempts.discard(self)
-        server = self._server
+
+    def _close_listener(self) -> None:
+        with self._lock:
+            server, self._server = self._server, None
         if server is not None:
-            self._server = None
             threading.Thread(target=_shutdown, args=(server,), daemon=True).start()
 
     def _clear_secrets(self) -> None:
@@ -522,7 +613,7 @@ class SignInAttempt:
                 self._result = ("code", code, client or self._client_id)
             self._event.set()
             ok = self._result[0] == "code"
-        self._close()
+        self._close_listener()
         if ok:
             return 200, "Sign-in received. You can close this window and return to the application."
         return 200, "Sign-in was not completed. You can close this window."
@@ -556,7 +647,7 @@ class SignInAttempt:
                     raise _auth_error("sign-in was not completed before the timeout", "sign_in_timeout")
             with self._lock:
                 state, result = self._state, self._result
-            if state == "expired":
+            if state == "expired" or time.monotonic() >= self._expires:
                 raise _auth_error("the sign-in attempt expired after five minutes", "sign_in_expired")
             if state == "cancelled" or result is None:
                 if cancel is not None and cancel.cancelled:
@@ -566,7 +657,8 @@ class SignInAttempt:
                 raise _auth_error("the sign-in attempt was cancelled", "sign_in_cancelled")
             if result[0] == "denied":
                 self._set("failed")
-                code = result[1] if _CLIENT_ID.fullmatch(result[1] or "") else None
+                code = result[1] if result[1] in ("access_denied", "login_required", "consent_required",
+                                                  "temporarily_unavailable", "server_error") else None
                 raise _auth_error("ChatGPT sign-in was declined or refused", "consent_denied", code=code)
             if result[0] == "invalid":
                 self._set("failed")
@@ -584,7 +676,7 @@ class SignInAttempt:
 
     def _set(self, state: str) -> None:
         with self._lock:
-            if self._state == "received":
+            if self._state in ("received", "committing"):
                 self._state = state
 
 
@@ -597,6 +689,7 @@ def _shutdown(server: HTTPServer) -> None:
 
 def _callback_handler(attempt: SignInAttempt) -> type:
     class Handler(BaseHTTPRequestHandler):
+        timeout = 1.0
         server_version = "modelSpell"
         sys_version = ""
 
@@ -699,9 +792,12 @@ class ChatGPTAccounts:
             self._closed = True
             attempts, self._attempts = list(self._attempts), set()
             self._quarantine.clear()
+            handles = [handle for group in self._inflight.values() for handle in group]
+            self._store.clear()
         for attempt in attempts:
             attempt.cancel()
-        self._store.clear()
+        for handle in handles:
+            handle.cancel()
 
     # -- state files --
     def _manifest(self) -> str:
@@ -770,7 +866,9 @@ class ChatGPTAccounts:
     def _locked(self, pid: str, deadline: float, cancel: CancelHandle | None = None) -> Iterator[None]:
         with self._lock:
             lock = self._thread_locks.setdefault(pid, threading.Lock())
-        while not lock.acquire(timeout=0.05):
+        if time.monotonic() >= deadline or (cancel is not None and cancel.cancelled):
+            _wait_step(deadline, cancel)
+        while not lock.acquire(timeout=max(0, min(0.05, deadline - time.monotonic()))):
             _wait_step(deadline, cancel)
         try:
             with self._file_lock(self._root / "locks" / f"{pid}.lock", deadline, cancel):
@@ -833,15 +931,29 @@ class ChatGPTAccounts:
             self._check_profile(profile)
             if label is not None:
                 raise ConfigError("label applies only to a new registration")
-            meta = self._load_meta(profile._id)
-            if meta.get("storage") != self._storage:
-                raise ConfigError("that registration belongs to a different storage mode")
-            if not isinstance(meta.get("client_id"), str):
-                raise _auth_error("registration has no issued client; sign in as a new registration", "unusable_record")
-            record = self._read_record(profile._id)
-            hint = record.get("id_token") if isinstance(record, dict) and record.get("schema") == _SCHEMA \
-                and isinstance(record.get("id_token"), str) else None
-            attempt = SignInAttempt._make(self, profile._id, meta["label"], meta["client_id"], reconsent, hint)
+            try:
+                with self._locked(profile._id, time.monotonic() + _LOCK_WAIT):
+                    meta = self._load_meta(profile._id)
+                    if meta.get("storage") != self._storage:
+                        raise ConfigError("that registration belongs to a different storage mode")
+                    if not isinstance(meta.get("client_id"), str):
+                        raise _auth_error("registration has no issued client; sign in as a new registration",
+                                          "unusable_record")
+                    generation = meta["generation"]
+                    with self._lock:
+                        fenced = (profile._id, generation) in self._fenced
+                    record = None
+                    if generation > meta["invalidated_through"] and not fenced:
+                        record = self._read_record(profile._id)
+            except _LockTimeout:
+                raise _auth_error("the registration is busy in another process", "session_busy") from None
+            hint = None
+            if (record and record.get("schema") == _SCHEMA and record.get("generation") == generation
+                    and record.get("subject") == meta.get("subject") and record.get("client_id") == meta["client_id"]
+                    and isinstance(record.get("id_token"), str)):
+                hint = record["id_token"]
+            attempt = SignInAttempt._make(self, profile._id, meta["label"], meta["client_id"], reconsent, hint,
+                                          baseline=(generation, meta["invalidated_through"]), was_fenced=fenced)
         with self._lock:
             closed = self._closed
             if not closed:
@@ -854,8 +966,14 @@ class ChatGPTAccounts:
     def status(self, profile: ChatGPTProfile) -> ChatGPTStatus:
         """A local snapshot: no refresh, model discovery or inference."""
         self._check_profile(profile)
+        try:
+            with self._locked(profile._id, time.monotonic() + _LOCK_WAIT):
+                return self._status_locked(profile, self._load_meta(profile._id))
+        except _LockTimeout:
+            raise _auth_error("the registration is busy in another process", "session_busy") from None
+
+    def _status_locked(self, profile: ChatGPTProfile, meta: dict) -> ChatGPTStatus:
         key = (profile._id, profile._generation)
-        meta = self._load_meta(profile._id)
         restart_safe = None
         with self._lock:
             fenced = key in self._fenced
@@ -865,6 +983,8 @@ class ChatGPTAccounts:
         state, record = None, None
         if fenced:
             state = "incomplete_sign_out" if key in self._incomplete else "signed_out"
+        elif meta["generation"] != profile._generation or meta["invalidated_through"] >= profile._generation:
+            state = _state(meta, None, profile._generation, time.time())
         else:
             try:
                 record = self._store.get(profile._id)
@@ -883,8 +1003,9 @@ class ChatGPTAccounts:
                              email=meta.get("email") if current else None,
                              name=meta.get("name") if current else None,
                              sign_out_restart_safe=restart_safe,
-                             last_turn_at=turn[0] if turn and current else None,
-                             last_turn_model=turn[1] if turn and current else None)
+                             last_turn_at=turn[0] if turn and signed_in else None,
+                             last_turn_model=turn[1] if turn and signed_in else None,
+                             renewable=bool(record and record.get("refresh_token") and signed_in))
 
     def sign_out(self, profile: ChatGPTProfile, *, timeout: float = 15.0) -> SignOutResult:
         """Stop local use now, then try revocation and credential deletion within `timeout` (§5.5)."""
@@ -896,20 +1017,26 @@ class ChatGPTAccounts:
         key = (pid, generation)
         with self._lock:
             self._fenced.add(key)
+            self._incomplete.setdefault(key, False)
             handles = self._inflight.pop(key, set())
             self._last_turn.pop(key, None)
+            quarantined = self._quarantine.get(pid)
+            if quarantined is not None and quarantined.get("generation") == generation:
+                self._quarantine.pop(pid)
+            else:
+                quarantined = None
         for handle in handles:
             handle.cancel()
         token_ref: str | None = None
         client_id: str | None = None
         remote = False
         if isinstance(self._store, _SessionStore):
-            record = self._store.get(pid)
-            if record is not None and record.get("generation") == generation:
-                token_ref = record.get("refresh_token") or record.get("access_token")
-                client_id = record.get("client_id")
-                self._store.delete(pid)
             with self._lock:
+                record = self._store.get(pid)
+                if record is not None and record.get("generation") == generation:
+                    token_ref = record.get("refresh_token")
+                    client_id = record.get("client_id")
+                    self._store.delete(pid)
                 self._incomplete.pop(key, None)
             try:
                 remote = self._revoke(token_ref, client_id, deadline)
@@ -921,34 +1048,34 @@ class ChatGPTAccounts:
             with self._locked(pid, deadline):
                 meta = self._load_meta(pid)
                 client_id = meta.get("client_id")
-                record = None
                 try:
-                    record = self._store.get(pid)
-                except _StorageError:
-                    pass
-                else:
-                    if isinstance(record, dict) and record.get("generation") == generation:
-                        token_ref = record.get("refresh_token") or record.get("access_token")
-                try:
-                    if generation > 0:
-                        meta["invalidated_through"] = max(int(meta.get("invalidated_through") or 0), generation)
+                    if generation > 0 and generation >= meta["generation"]:
+                        meta["invalidated_through"] = max(meta["invalidated_through"], generation)
                         meta["pending_cleanup"] = True
                         self._write_meta(meta)
-                    invalidated = True
+                    invalidated = generation > 0 and generation <= meta["invalidated_through"]
                 except OSError:
                     invalidated = False
+                try:
+                    record = self._store.get(pid, deadline=deadline)
+                except _StorageError:
+                    record = None
+                if record is not None and record.get("generation") == generation:
+                    token_ref = record.get("refresh_token")
+                if quarantined is not None:
+                    token_ref = quarantined.get("refresh_token")
+                deleted = self._delete_generation(pid, generation, deadline=deadline)
                 try:
                     remote = self._revoke(token_ref, client_id, deadline)
                 finally:
                     token_ref = None
-                deleted = self._delete_generation(pid, generation)
-                if deleted and invalidated and meta.get("pending_cleanup"):
+                if deleted and invalidated and generation == meta["generation"] and meta.get("pending_cleanup"):
                     meta["pending_cleanup"] = False
                     try:
                         self._write_meta(meta)
                     except OSError:
                         pass  # restart-safe already; a retry clears the marker
-        except (_LockTimeout, Cancelled):
+        except (_LockTimeout, Cancelled, OSError):
             pass
         except ChatGPTAuthError as exc:
             if exc.reason not in ("unusable_record", "unknown_profile"):
@@ -972,16 +1099,16 @@ class ChatGPTAccounts:
             raise ConfigError("profile must be a ChatGPTProfile from this ChatGPTAccounts manager")
         self._check_open()
 
-    def _delete_generation(self, pid: str, generation: int) -> bool:
+    def _delete_generation(self, pid: str, generation: int, *, deadline: float | None = None) -> bool:
         """Delete the secret record unless it belongs to a newer generation; True when verified absent."""
         try:
-            record = self._store.get(pid)
+            record = self._store.get(pid, deadline=deadline)
             if isinstance(record, dict) and isinstance(record.get("generation"), int) \
                     and record["generation"] > generation:
                 return True  # a newer session owns the record; ours is gone
             if record is not None:
-                self._store.delete(pid)
-            return self._store.get(pid) is None
+                self._store.delete(pid, deadline=deadline)
+            return self._store.get(pid, deadline=deadline) is None
         except _StorageError:
             return False
 
@@ -991,10 +1118,10 @@ class ChatGPTAccounts:
             return False
         try:
             _, WebApplicationClient = _deps()
-            config = self._oidc_config(max(0.1, min(_AUTH_TIMEOUT, deadline - time.monotonic())))
+            config = self._oidc_config(min(_AUTH_TIMEOUT, _remaining(deadline)), deadline=deadline)
             _, _, body = WebApplicationClient(client_id).prepare_token_revocation_request(
                 config["revocation_endpoint"], token, token_type_hint="refresh_token", client_id=client_id)
-        except (ModelSpellError, ValueError):
+        except (ModelSpellError, ValueError, OSError):
             return False
         fields = dict(urllib.parse.parse_qsl(body))
         for _ in range(2):
@@ -1003,20 +1130,20 @@ class ChatGPTAccounts:
                 return False
             try:
                 return _post_form(config["revocation_endpoint"], fields, min(_AUTH_TIMEOUT, remaining),
-                                  (token,), expect_json=False) == 200
+                                  (token,), expect_json=False, deadline=deadline) == 200
             except ChatGPTAuthError as exc:
                 if exc.status is None or exc.status < 500:
                     return False
-            except ModelSpellError:
+            except (ModelSpellError, OSError):
                 pass
         return False
 
     # -- OpenID configuration and identity validation (§5.1, §5.2) --
-    def _oidc_config(self, timeout: float) -> dict:
+    def _oidc_config(self, timeout: float, *, deadline: float | None = None) -> dict:
         with self._lock:
             if self._oidc is not None:
                 return self._oidc
-        doc = _get_json(DISCOVERY_URL, timeout)
+        doc = _get_json(DISCOVERY_URL, timeout, deadline)
         if not isinstance(doc, dict) or doc.get("issuer") != ISSUER:
             raise _auth_error("OpenID discovery issuer is not OpenAI's", "discovery_invalid")
         config = {}
@@ -1100,7 +1227,7 @@ class ChatGPTAccounts:
             code_verifier=attempt._verifier, resource=RESOURCE)
         try:
             doc = _post_form(TOKEN_URL, dict(urllib.parse.parse_qsl(body)), _AUTH_TIMEOUT,
-                             (code, attempt._verifier))
+                             (code, attempt._verifier, attempt._url))
         except ChatGPTAuthError as exc:
             if exc.code == "invalid_grant":
                 raise _auth_error("the authorization code was refused; start sign-in again", "invalid_grant",
@@ -1123,10 +1250,19 @@ class ChatGPTAccounts:
         try:
             with self._locked(pid, deadline, cancel=None):
                 meta = self._load_meta(pid)
+                previous = (pid, meta["generation"])
+                with self._lock:
+                    self._check_open()
+                    incomplete = previous in self._incomplete
+                    fenced = previous in self._fenced
+                if (meta["generation"], meta["invalidated_through"]) != attempt._baseline or (
+                    fenced and not attempt._was_fenced
+                ):
+                    raise _auth_error("the registration changed during sign-in", "sign_in_finished")
                 if meta.get("subject") not in (None, claims["sub"]):
                     raise _auth_error("the signed-in account differs from the selected registration",
                                       "identity_mismatch")
-                if meta.get("pending_cleanup") and not self._delete_generation(pid, int(meta.get("generation") or 0)):
+                if (incomplete or meta.get("pending_cleanup")) and not self._delete_generation(pid, meta["generation"]):
                     raise _auth_error("an earlier sign-out left credentials behind; retry sign_out() for this "
                                       "registration first", "incomplete_sign_out")
                 generation = max(int(meta.get("generation") or 0), int(meta.get("invalidated_through") or 0)) + 1
@@ -1137,7 +1273,18 @@ class ChatGPTAccounts:
                           "earliest_refresh_at": tokens.earliest_refresh_at, "renewal_in_progress": False,
                           "unusable": False}
                 try:
-                    self._store.put(pid, record)
+                    with attempt._lock, self._lock:
+                        self._check_open()
+                        key = (pid, meta["generation"])
+                        if (attempt._state != "received" or time.monotonic() >= attempt._expires
+                                or (cancel is not None and cancel.cancelled)
+                                or (key in self._fenced and not attempt._was_fenced)):
+                            raise _auth_error("the sign-in attempt is no longer active", "sign_in_finished")
+                        attempt._state = "committing"
+                        if isinstance(self._store, _SessionStore):
+                            self._store.put(pid, record)
+                    if not isinstance(self._store, _SessionStore):
+                        self._store.put(pid, record)
                 except _StorageError:
                     raise _auth_error("secure credential storage is locked or unavailable",
                                       "secure_storage_unavailable") from None
@@ -1155,6 +1302,9 @@ class ChatGPTAccounts:
             raise _auth_error("the registration is busy in another process", "session_busy") from None
         with self._lock:
             self._attempts.discard(attempt)
+            self._quarantine.pop(pid, None)
+            self._incomplete.pop(previous, None)
+            self._last_turn.pop(previous, None)
         return self._handle(meta)
 
     # -- dispatch credentials (§5.4) --
@@ -1166,6 +1316,9 @@ class ChatGPTAccounts:
             with self._locked(profile._id, time.monotonic() + _LOCK_WAIT, cancel):
                 meta = self._load_meta(profile._id)
                 self._check_fence(key)
+                if profile._generation <= meta["invalidated_through"]:
+                    state = "incomplete_sign_out" if meta.get("pending_cleanup") else "signed_out"
+                    raise _state_error(state)
                 record = self._read_record(profile._id)
                 state = _state(meta, record, profile._generation, time.time())
                 if state == "ready":
@@ -1175,6 +1328,7 @@ class ChatGPTAccounts:
                 token = self._renew(profile, meta, record)
         except _LockTimeout:
             raise _auth_error("the registration is busy in another process", "session_busy") from None
+        self._check_open()
         if cancel is not None and cancel.cancelled:  # renewal was finished and persisted first
             raise Cancelled("cancelled before sending")
         return token
@@ -1189,8 +1343,18 @@ class ChatGPTAccounts:
         """Crash-safe rotation: mark in progress, exchange once, commit the validated successor."""
         _, WebApplicationClient = _deps()
         pid = profile._id
+        def save(value: dict) -> None:
+            if isinstance(self._store, _SessionStore):
+                with self._lock:
+                    self._check_open()
+                    if (pid, profile._generation) in self._fenced:
+                        raise _state_error("signed_out")
+                    self._store.put(pid, value)
+            else:
+                self._store.put(pid, value)
+
         try:
-            self._store.put(pid, dict(record, renewal_in_progress=True))
+            save(dict(record, renewal_in_progress=True))
         except _StorageError:
             raise _auth_error("secure credential storage is locked or unavailable",
                               "secure_storage_unavailable") from None
@@ -1201,7 +1365,7 @@ class ChatGPTAccounts:
 
         def restore(reason: str, message: str, **kw: Any) -> ChatGPTAuthError:
             try:
-                self._store.put(pid, record)
+                save(record)
             except _StorageError:
                 return _auth_error("renewal outcome is uncertain; sign in again", "renewal_uncertain")
             return _auth_error(message, reason, **kw)
@@ -1213,17 +1377,11 @@ class ChatGPTAccounts:
                 unusable = dict(record, renewal_in_progress=False, unusable=True, access_token=None,
                                 refresh_token=None)
                 try:
-                    self._store.put(pid, unusable)
+                    save(unusable)
                 except _StorageError:
                     pass
                 raise _auth_error("the ChatGPT session can no longer be renewed; sign in again",
                                   "reauthorization_required", status=exc.status, code=exc.code) from None
-            if exc.code == "invalid_client":
-                raise restore("invalid_client", "the registration's client was refused", status=exc.status,
-                              code=exc.code) from None
-            if exc.status is not None and (exc.status >= 500 or exc.status == 429):
-                raise restore("renewal_temporarily_unavailable", "token renewal is temporarily unavailable",
-                              status=exc.status, code=exc.code) from None
             raise _auth_error("renewal outcome is uncertain; sign in again", "renewal_uncertain",
                               status=exc.status, code=exc.code) from None
         except ModelSpellError as exc:
@@ -1243,10 +1401,11 @@ class ChatGPTAccounts:
                          scope=scope, expires_at=tokens.expires_at, earliest_refresh_at=tokens.earliest_refresh_at,
                          renewal_in_progress=False)
         try:
-            self._store.put(pid, successor)
+            save(successor)
         except _StorageError:
             with self._lock:
-                self._quarantine[pid] = successor  # never dispatched from; reported as uncertain renewal
+                if not self._closed and (pid, profile._generation) not in self._fenced:
+                    self._quarantine[pid] = successor  # never dispatched from; reported as uncertain renewal
             raise _auth_error("renewed credentials could not be stored securely; sign in again",
                               "renewal_persist_failed") from None
         if PLAN_SCOPE not in scope:
@@ -1258,7 +1417,7 @@ class ChatGPTAccounts:
         self._check_profile(profile)
         key = (profile._id, profile._generation)
         with self._lock:
-            if key in self._fenced:
+            if self._closed or key in self._fenced:
                 handle.cancel()
             self._inflight.setdefault(key, set()).add(handle)
 
@@ -1282,7 +1441,7 @@ def _wait_step(deadline: float, cancel: CancelHandle | None) -> None:
         raise exc
     if time.monotonic() >= deadline:
         raise _LockTimeout()
-    time.sleep(0.02)
+    time.sleep(max(0, min(0.02, deadline - time.monotonic())))
 
 
 def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
@@ -1294,7 +1453,8 @@ def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
         return "signed_out"
     if record is None:
         return "signed_out"
-    if record.get("schema") != _SCHEMA:
+    if (record.get("schema") != _SCHEMA or record.get("subject") != meta.get("subject")
+            or record.get("client_id") != meta.get("client_id")):
         return "reauthorization_required"  # fail closed; the record is left unchanged
     if record.get("generation") != generation:
         return "signed_out"
@@ -1302,20 +1462,19 @@ def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
         return "reauthorization_required"
     if record.get("renewal_in_progress"):
         return "renewal_uncertain"
+    expires = record.get("expires_at")
+    if (not isinstance(expires, (int, float)) or not math.isfinite(expires)
+            or not isinstance(record.get("access_token"), str) or not record["access_token"]):
+        return "reauthorization_required"
     scope = record.get("scope")
     if not isinstance(scope, list) or PLAN_SCOPE not in scope:
-        return "identity_only"
-    expires = record.get("expires_at")
-    if not isinstance(expires, (int, float)) or not isinstance(record.get("access_token"), str):
-        return "reauthorization_required"
+        return "identity_only" if now < expires else "reauthorization_required"
     earliest = record.get("earliest_refresh_at")
-    if now < expires - _REFRESH_MARGIN:
-        return "ready"
-    if isinstance(earliest, (int, float)) and now < earliest and now < expires - _LEEWAY:
-        return "ready"
-    if isinstance(record.get("refresh_token"), str) and record["refresh_token"]:
+    can_renew = (bool(record.get("refresh_token"))
+                 and (earliest is None or now >= earliest))
+    if can_renew and now >= expires - _REFRESH_MARGIN:
         return "renewal_needed"
-    return "reauthorization_required"
+    return "ready" if now < expires else "reauthorization_required"
 
 
 _STATE_ERRORS = {

@@ -63,7 +63,7 @@ Changes under `modelspell/` must keep these; tests enforce most of them.
 
 - **Standard library only in the base.** No runtime dependencies (K5). The single exception is the
   documented optional submodule `modelspell/chatgpt.py`, which may import `jwt`, `oauthlib`,
-  `keyring` and `secretstorage`, only inside functions, only from the `chatgpt` extra. K5 enforces
+  `keyring`, `secretstorage` and `jeepney`, only inside functions, only from the `chatgpt` extra. K5 enforces
   all three conditions; the wheel's METADATA may carry only extra-conditional requirements.
 - **No side effects.** No printing, logging, file I/O, network at import, or module-level mutable
   state (§2, K2). This is why the version lives in a `.py` file rather than a text file read at
@@ -260,7 +260,8 @@ each platform install the same checksummed committed wheel with its extra, recor
 dependency versions, keep `OPENAI_API_KEY` and `OPENROUTER_API_KEY` unset, and start from a fresh
 test `state_dir` (never delete the owner's normal credentials). Then run
 `python examples/chatgpt_plan.py --state-dir <fresh private dir> [--storage session]` and follow its
-prompts: sign-in and consent (L01), catalog and a plain request without callbacks (L02), the
+prompts: sign-in and consent (L01), then explicitly choose a listed model (or pass its slug with
+`--model`) for a plain request without callbacks (L02), the
 read-only `read_evidence` round trip with a locally checked JSON answer (L03), callbacks and Stop
 (L04), restart reuse and sign-out (L05; renewal is recorded as not run unless its timing allowed it).
 Record per platform and storage mode: commit, wheel SHA-256, Python/OS/WSL versions, dependency

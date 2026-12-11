@@ -47,7 +47,7 @@ def test_catalog_parsing_keeps_service_order(chatgpt_fake, ep, fake_keyring, pla
         {"slug": "zeta", "display_name": "Zeta again", "visibility": "list"},
         {"slug": "", "visibility": "list"}, {"display_name": "no slug"}, "junk", {"slug": "noname", "visibility": "list"}]}
     models = list_models(ep)
-    assert [(m.id, m.name) for m in models] == [("zeta", "Zeta"), ("alpha", "Alpha"), ("noname", None)]
+    assert [(m.id, m.name) for m in models] == [("zeta", "Zeta"), ("alpha", "Alpha")]
     assert all(m.context_length is None and m.supports_tools is None and m.pricing is None for m in models)
     (request,) = [r for r in chatgpt_fake.requests if r["path"] == "/v1/models"]
     assert request["headers"]["authorization"] == f"Bearer {token_of(fake_keyring, plan_profile)}"
@@ -60,7 +60,8 @@ def test_catalog_empty_results(chatgpt_fake, ep, catalog, expected):
     assert list_models(ep) == expected
 
 
-@pytest.mark.parametrize("catalog", [{"data": []}, {"models": "x"}, [], {"models": [1, "a", {"id": "x"}]}])
+@pytest.mark.parametrize("catalog", [{"data": []}, {"models": "x"}, [], {"models": [1, "a", {"id": "x"}]},
+    {"models": [{"slug": "nameless", "visibility": "list"}]}])
 def test_catalog_malformed(chatgpt_fake, ep, catalog):
     chatgpt_fake.catalog = catalog
     with pytest.raises(ResponseFormatError):
@@ -400,3 +401,40 @@ def test_request_errors_redact_bearer(chatgpt_fake, ep, fake_keyring, plan_profi
     with pytest.raises(ChatGPTRequestError) as info:
         complete(ep, "gpt-test", "hi")
     assert token not in "".join(traceback.format_exception(info.value)) + info.value.body
+
+
+def test_streamed_namespace_conflict_is_refused(chatgpt_fake, ep):
+    events = F().call_events()
+    events[1]["item"]["namespace"] = "unexpected"
+    chatgpt_fake.responses = [events]
+    with pytest.raises(ResponseFormatError, match="namespace"):
+        complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)
+
+
+def test_invalid_terminal_output_raises_package_error(chatgpt_fake, ep):
+    events = F().text_events()
+    events[-1]["response"]["output"] = 1
+    chatgpt_fake.responses = [events]
+    with pytest.raises(ResponseFormatError, match="output list"):
+        complete(ep, "gpt-test", "hi")
+
+
+def test_plan_preserves_caller_backend_error(chatgpt_fake, ep):
+    error = BackendError("caller error")
+
+    def callback(text):
+        raise error
+
+    with pytest.raises(BackendError) as info:
+        complete(ep, "gpt-test", "hi", on_text=callback)
+    assert info.value is error
+
+
+def test_plan_redacts_public_error_fields(chatgpt_fake, ep, fake_keyring, plan_profile):
+    from modelspell.chatgpt import ChatGPTRequestError
+
+    token = token_of(fake_keyring, plan_profile)
+    chatgpt_fake.responses = [(400, {"error": {"code": token, "param": token}}, {"x-request-id": token})]
+    with pytest.raises(ChatGPTRequestError) as info:
+        complete(ep, "gpt-test", "hi")
+    assert (info.value.code, info.value.param, info.value.request_id) == (None, None, None)

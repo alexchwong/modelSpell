@@ -53,6 +53,11 @@ class Call:
               body: Any = None, **kw: Any) -> ModelSpellError:
         if body is not None:
             kw["body"] = self.redact(body)[:limit]  # redact first, truncate second
+        if self.route in ("chatgpt_auth", "chatgpt_plan"):
+            for name in ("code", "param", "request_id"):
+                value = kw.get(name)
+                if isinstance(value, str) and self.redact(value) != value:
+                    kw[name] = None
         return cls(self.redact(message), **kw)
 
 

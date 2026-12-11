@@ -15,7 +15,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = ["pytest"]
 # Optional ChatGPT plan sign-in (modelspell.chatgpt). The base install stays dependency-free.
-chatgpt = ["oauthlib>=3.2.2,<5", "PyJWT[crypto]>=2.8,<3", "keyring>=25,<26"]
+chatgpt = ["oauthlib>=3.2.2,<5", "PyJWT[crypto]>=2.8,<3", "keyring>=25,<26", "jeepney>=0.9,<1; sys_platform == 'linux'"]
 
 [project.urls]
 Source = "https://github.com/alexchwong/modelSpell"
