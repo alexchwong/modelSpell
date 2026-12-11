@@ -811,6 +811,38 @@ def test_sign_out_deadline_covers_revocation_dns(accounts, chatgpt_fake, plan_pr
     assert result.local_cleared and result.restart_safe and not result.remote_confirmed
 
 
+def test_sign_out_deadline_covers_tls_trust_store(accounts, chatgpt_fake, plan_profile, monkeypatch):
+    import ssl
+    from modelspell import chatgpt
+
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    load_certs = ssl.SSLContext.load_default_certs
+
+    def stalled_load(context, *args, **kwargs):
+        entered.set()
+        try:
+            release.wait(3)
+            return load_certs(context, *args, **kwargs)
+        finally:
+            finished.set()
+
+    def resolve_https(url):
+        return chatgpt_fake.resolve(url).replace("http://", "https://", 1)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(chatgpt._plan, "_resolve_url", resolve_https)
+        fault.setattr(ssl.SSLContext, "load_default_certs", stalled_load)
+        started = time.monotonic()
+        try:
+            result = accounts.sign_out(plan_profile, timeout=0.35)
+            assert entered.is_set() and time.monotonic() - started < 1
+            assert result == chatgpt.SignOutResult(True, True, False, "remote_revocation_unconfirmed")
+        finally:
+            release.set()
+        assert finished.wait(3)
+    assert not chatgpt_fake.revoked
+
+
 def test_sign_out_is_bounded_when_store_locked_or_busy(chatgpt_fake, accounts, fake_keyring, plan_profile):
     fake_keyring.locked = True
     result = accounts.sign_out(plan_profile, timeout=2)

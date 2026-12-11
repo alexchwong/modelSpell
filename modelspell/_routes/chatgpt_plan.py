@@ -330,6 +330,7 @@ def parse_stream(events, acc: Acc, call, response):
 def parse_tool_stream(events, acc: Acc, call, response, tool_names: frozenset[str]):
     """A completed tool turn: (Result, replay items). Never returns a diagnostic turn."""
     streamed: dict[int, dict] = {}
+    added_items: dict[int, dict] = {}
     done_items: dict[int, dict] = {}
 
     def on_item(etype: str, doc: Mapping) -> None:
@@ -338,14 +339,19 @@ def parse_tool_stream(events, acc: Acc, call, response, tool_names: frozenset[st
             if not isinstance(item, dict):
                 raise _bad(call, f"{etype} without an item")
             index = _index(call, doc)
-            if etype.endswith(".done"):
-                done_items[index] = item
+            finished = etype.endswith(".done")
+            items = done_items if finished else added_items
+            previous = items.get(index)
+            if (previous is not None and previous != item
+                    and (previous.get("type") == "function_call" or item.get("type") == "function_call")):
+                raise _bad(call, f"conflicting {etype} events for output item {index}")
+            items[index] = item
             if item.get("type") == "function_call":
                 if "namespace" in item and item["namespace"] != NAMESPACE:
                     raise _bad(call, "streamed call has an unexpected namespace")
                 acc.admit()
                 entry = _track(call, streamed, index, item.get("id"))
-                entry["done" if etype.endswith(".done") else "added"] = item
+                entry["done" if finished else "added"] = item
         elif etype in ("response.function_call_arguments.delta", "response.function_call_arguments.done"):
             acc.admit()
             entry = _track(call, streamed, _index(call, doc), doc.get("item_id"))
@@ -354,9 +360,12 @@ def parse_tool_stream(events, acc: Acc, call, response, tool_names: frozenset[st
                     raise _bad(call, "argument fragment is not a string")
                 entry["deltas"].append(doc["delta"])
             else:
-                if not isinstance(doc.get("arguments"), str):
+                arguments = doc.get("arguments")
+                if not isinstance(arguments, str):
                     raise _bad(call, "argument string is not a string")
-                entry["args_done"] = doc["arguments"]
+                if entry["args_done"] is not None and entry["args_done"] != arguments:
+                    raise _bad(call, "conflicting completed argument strings")
+                entry["args_done"] = arguments
 
     final, parts, raw_usage = _read(events, acc, call, response, on_item)
     output = _reconcile(call, streamed, done_items, final)

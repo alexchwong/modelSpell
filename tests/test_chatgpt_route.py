@@ -3,6 +3,7 @@ import json
 import threading
 import time
 import traceback
+from copy import deepcopy
 from decimal import Decimal
 
 import pytest
@@ -422,6 +423,27 @@ def test_empty_terminal_output_reconciles_done_call(chatgpt_fake, ep, conflict):
     chatgpt_fake.responses = [events]
     if conflict is not None:
         with pytest.raises(ResponseFormatError, match=conflict):
+            complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)
+    else:
+        turn = complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)
+        assert turn.clean and [call.id for call in turn.tool_calls] == ["call_1"]
+
+
+@pytest.mark.parametrize("index", [1, 3, 4])
+@pytest.mark.parametrize("conflict", [False, True])
+def test_repeated_tool_stream_events_preserve_evidence(chatgpt_fake, ep, index, conflict):
+    events = F().call_events()
+    events[-1]["response"]["output"] = []
+    repeated = deepcopy(events[index])
+    if conflict:
+        if index == 3:
+            repeated["arguments"] = '{"key":"008"}'
+        else:
+            repeated["item"]["call_id"] = "different_call"
+    events.insert(index, repeated)
+    chatgpt_fake.responses = [events]
+    if conflict:
+        with pytest.raises(ResponseFormatError, match="conflicting"):
             complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)
     else:
         turn = complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)

@@ -160,9 +160,17 @@ class _WatchedHandlerMixin:
         self._watch = watch
 
     def do_open(self, http_class, req, **kwargs):
-        cls = (_WatchedHTTPSConnection if issubclass(http_class, http.client.HTTPSConnection)
-               else _WatchedHTTPConnection)
-        return super().do_open(functools.partial(cls, watch=self._watch), req, **kwargs)
+        https = issubclass(http_class, http.client.HTTPSConnection)
+        cls = _WatchedHTTPSConnection if https else _WatchedHTTPConnection
+
+        def connection(*args, **options):
+            create = functools.partial(cls, *args, watch=self._watch, **options)
+            # Older urllib versions leave TLS context creation to HTTPSConnection.
+            if https and self._watch.deadline is not None and options.get("context") is None:
+                return _call_until(self._watch.deadline, create)
+            return create()
+
+        return super().do_open(connection, req, **kwargs)
 
 
 class _WatchedHTTPHandler(_WatchedHandlerMixin, urllib.request.HTTPHandler):
@@ -181,12 +189,18 @@ def _request(call: Call, headers: dict[str, str], data: bytes | None, extra_head
     hdrs.update(extra_headers or {})
     req = urllib.request.Request(call.url, data=data, headers=hdrs,
                                  method="POST" if data is not None else "GET")
-    if watch is None:  # discovery (MS-6): 0.2.1's opener
-        opener = urllib.request.build_opener(_NoRedirectHandler())  # includes ProxyHandler
-    else:  # build_opener omits its default HTTP(S) handlers when subclasses are given
-        opener = urllib.request.build_opener(_NoRedirectHandler(), _WatchedHTTPHandler(watch),
-                                             _WatchedHTTPSHandler(watch))
+    def watched_opener():
+        # Newer urllib versions load TLS roots when creating the HTTPS handler.
+        return urllib.request.build_opener(_NoRedirectHandler(), _WatchedHTTPHandler(watch),
+                                           _WatchedHTTPSHandler(watch))
+
     try:
+        if watch is None:  # discovery (MS-6): 0.2.1's opener
+            opener = urllib.request.build_opener(_NoRedirectHandler())  # includes ProxyHandler
+        elif watch.deadline is not None:
+            opener = _call_until(watch.deadline, watched_opener)
+        else:
+            opener = watched_opener()
         return opener.open(req, timeout=call.timeout)
     except urllib.error.HTTPError as exc:
         raise _http_error(call, exc) from None
