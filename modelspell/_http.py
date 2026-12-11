@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from ._cancel import _Watch
+from ._cancel import _Watch, _call_until
 from .errors import (AuthError, BackendError, ConnectError, ModelSpellError,
                      RequestTimeout, ResponseFormatError)
 
@@ -70,7 +70,12 @@ def _watched_connection(watch: _Watch, address, timeout=socket._GLOBAL_DEFAULT_T
     host, port = address
     wait = None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
     err: OSError | None = None
-    for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+
+    def resolve():
+        return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+
+    addresses = resolve() if watch.deadline is None else _call_until(watch.deadline, resolve)
+    for af, socktype, proto, _, sa in addresses:
         sock = socket.socket(af, socktype, proto)
         dup = None
         try:

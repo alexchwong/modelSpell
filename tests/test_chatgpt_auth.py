@@ -708,7 +708,7 @@ def test_deletion_failure_after_durable_invalidation(chatgpt_fake, accounts, fak
 def test_both_persistence_mechanisms_failing(chatgpt_fake, accounts, fake_keyring, plan_profile, monkeypatch):
     from modelspell.chatgpt import ChatGPTAuthError
 
-    def no_write(meta):
+    def no_write(meta, *, deadline=None):
         raise OSError(28, "No space left on device")
 
     monkeypatch.setattr(accounts, "_write_meta", no_write)
@@ -723,19 +723,92 @@ def test_both_persistence_mechanisms_failing(chatgpt_fake, accounts, fake_keyrin
     assert not _inference_posts(chatgpt_fake)
 
 
-def test_deletion_succeeds_although_invalidation_failed(chatgpt_fake, accounts, fake_keyring, plan_profile,
-                                                       monkeypatch, tmp_path):
-    from modelspell.chatgpt import ChatGPTAccounts
+def test_deletion_fences_other_managers_pending_sign_in_when_invalidation_fails(
+        chatgpt_fake, accounts, plan_profile, monkeypatch, tmp_path):
+    from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError
 
-    def no_write(meta):
+    def no_write(meta, *, deadline=None):
         raise OSError(28, "No space left on device")
 
+    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "state") as other:
+        (listed,) = other.list_profiles()
+        pending = other.start_sign_in(profile=listed)
+        with monkeypatch.context() as fault:
+            fault.setattr(accounts, "_write_meta", no_write)
+            result = accounts.sign_out(plan_profile)
+        assert result.local_cleared and result.restart_safe
+        chatgpt_fake.browser(pending, client_id=None)
+        with pytest.raises(ChatGPTAuthError, match="removed during sign-in"):
+            pending.wait()
+        assert other.status(listed).credential_state == "signed_out"
+
+        fresh = _fakes().sign_in(chatgpt_fake, other, profile=listed, client_id=None)
+        assert other.status(fresh).credential_state == "ready"
+
+
+def test_absence_without_invalidation_does_not_establish_restart_safety(accounts, plan_profile, monkeypatch):
+    def no_write(meta, *, deadline=None):
+        raise OSError(28, "No space left on device")
+
+    accounts._store.delete(plan_profile.id)
     monkeypatch.setattr(accounts, "_write_meta", no_write)
     result = accounts.sign_out(plan_profile)
-    assert result.local_cleared and result.restart_safe
-    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "state") as restarted:
-        (listed,) = restarted.list_profiles()
-        assert restarted.status(listed).credential_state == "signed_out"
+    assert result.local_cleared and not result.restart_safe
+    assert result.reason == "local_cleanup_incomplete"
+
+
+def test_sign_out_deadline_covers_metadata_fsync(accounts, plan_profile, monkeypatch, tmp_path):
+    from modelspell import chatgpt
+
+    entered, release = threading.Event(), threading.Event()
+    real_fsync = chatgpt.os.fsync
+
+    def stalled_fsync(fd):
+        entered.set()
+        release.wait(3)
+        return real_fsync(fd)
+
+    with chatgpt.ChatGPTAccounts("agentSpell", state_dir=tmp_path / "state") as other:
+        try:
+            with monkeypatch.context() as fault:
+                fault.setattr(chatgpt.os, "fsync", stalled_fsync)
+                started = time.monotonic()
+                result = accounts.sign_out(plan_profile, timeout=0.25)
+                assert time.monotonic() - started < 1
+                assert entered.is_set()
+                assert result == chatgpt.SignOutResult(False, False, False, "local_cleanup_incomplete")
+                # The stalled writer still holds the registration flock across managers.
+                with pytest.raises(chatgpt._LockTimeout):
+                    with other._locked(plan_profile.id, time.monotonic() + 0.1):
+                        pytest.fail("registration unlocked with a metadata write still in flight")
+        finally:
+            release.set()
+        (listed,) = other.list_profiles()
+        assert other.status(listed).credential_state == "ready"
+        assert other.sign_out(listed).local_cleared
+
+
+def test_sign_out_deadline_covers_revocation_dns(accounts, chatgpt_fake, plan_profile, monkeypatch):
+    import socket
+
+    entered, release = threading.Event(), threading.Event()
+    resolve = socket.getaddrinfo
+
+    def stalled_resolution(*args):
+        entered.set()
+        release.wait(3)
+        return resolve(*args)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(socket, "getaddrinfo", stalled_resolution)
+        started = time.monotonic()
+        try:
+            result = accounts.sign_out(plan_profile, timeout=0.35)
+            assert time.monotonic() - started < 1
+        finally:
+            release.set()
+    assert entered.is_set() and not chatgpt_fake.revoked
+    assert result.local_cleared and result.restart_safe and not result.remote_confirmed
 
 
 def test_sign_out_is_bounded_when_store_locked_or_busy(chatgpt_fake, accounts, fake_keyring, plan_profile):
@@ -890,6 +963,29 @@ def test_close_shuts_listeners_and_refuses_new_attempts(chatgpt_fake, accounts):
     assert redirect.startswith("http://127.0.0.1:")
 
 
+@pytest.mark.parametrize(("item", "answer", "expected_ok"), [
+    ("item-008", '{"item":"item-007","colour":"blue"}', False),
+    ("item-007", '{"item":"item-007","colour":"blue"}', False),
+    ("item-007", '{"item":"item-007","colour":"orange"}', True),
+])
+def test_example_validates_l03_evidence(chatgpt_fake, plan_profile, monkeypatch, item, answer, expected_ok):
+    import runpy
+    from pathlib import Path
+
+    example = runpy.run_path(str(Path(__file__).resolve().parents[1] / "examples" / "chatgpt_plan.py"))
+    monkeypatch.setitem(example["EVIDENCE"], "item-007", "orange")
+    events = _fakes().call_events(arguments=json.dumps({"item": item}))
+    chatgpt_fake.responses = [events, _fakes().text_events(answer)]
+    result = example["tool_round_trip"](Endpoint("chatgpt_plan", profile=plan_profile), "gpt-test")
+    assert result.get("json_ok", False) is expected_ok
+    requests = _inference_posts(chatgpt_fake)
+    if item == "item-008":
+        assert result["tool"] == "invalid_call" and len(requests) == 1
+    else:
+        (output,) = [entry for entry in requests[-1]["json"]["input"] if entry.get("type") == "function_call_output"]
+        assert output["call_id"] == "call_1" and json.loads(output["output"]) == {"colour": "orange"}
+
+
 def test_received_attempt_expires_before_exchange(chatgpt_fake, accounts, monkeypatch):
     from modelspell import chatgpt
 
@@ -999,13 +1095,63 @@ def test_close_cannot_restore_session_secrets_after_refresh(chatgpt_fake, tmp_pa
         assert not _inference_posts(chatgpt_fake)
 
 
+@pytest.mark.parametrize("result_kind", ["success", "uncertain", "timeout"])
+def test_session_sign_out_during_rotation(chatgpt_fake, tmp_path, monkeypatch, result_kind):
+    from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError
+
+    with ChatGPTAccounts("Audit session", state_dir=tmp_path / "session", storage="session") as session:
+        profile = _fakes().sign_in(chatgpt_fake, session)
+        record = session._store.get(profile.id)
+        session._store.put(profile.id, dict(record, expires_at=time.time() - 10))
+        rotated, resume = threading.Event(), threading.Event()
+        token_handler = chatgpt_fake._token
+        revoke_session = session._revoke_session
+        errors, successors = [], []
+
+        def held_refresh(form):
+            status, payload = token_handler(form)
+            assert status == 200 and form["grant_type"] == "refresh_token"
+            successors.append(payload["refresh_token"])
+            rotated.set()
+            assert resume.wait(5)
+            return (503, {"error": "server_error"}) if result_kind == "uncertain" else (status, payload)
+
+        def release_at_sign_out(*args):
+            if result_kind != "timeout":
+                resume.set()
+            return revoke_session(*args)
+
+        def dispatch():
+            try:
+                complete(Endpoint("chatgpt_plan", profile=profile), "gpt-test", "hi")
+            except (ChatGPTAuthError, Cancelled) as error:
+                errors.append(error)
+
+        monkeypatch.setattr(chatgpt_fake, "_token", held_refresh)
+        monkeypatch.setattr(session, "_revoke_session", release_at_sign_out)
+        worker = threading.Thread(target=dispatch)
+        worker.start()
+        try:
+            assert rotated.wait(3)
+            result = session.sign_out(profile, timeout=0.2 if result_kind == "timeout" else 5)
+        finally:
+            resume.set()
+            worker.join(5)
+        assert errors and session._store.get(profile.id) is None and not session._session_revocations
+        assert not _inference_posts(chatgpt_fake)
+        assert result.local_cleared and result.restart_safe
+        assert result.remote_confirmed is (result_kind == "success")
+        expected = {"success": successors, "uncertain": [record["refresh_token"]], "timeout": []}
+        assert chatgpt_fake.revoked == expected[result_kind]
+
+
 def test_failed_sign_out_requires_cleanup_even_when_metadata_recovers(chatgpt_fake, accounts, fake_keyring,
                                                                           plan_profile, monkeypatch):
     from modelspell.chatgpt import ChatGPTAuthError
 
     fake_keyring.fail_delete = True
     with monkeypatch.context() as fault:
-        def failed_write(meta):
+        def failed_write(meta, *, deadline=None):
             raise OSError("synthetic metadata write failure")
 
         fault.setattr(accounts, "_write_meta", failed_write)

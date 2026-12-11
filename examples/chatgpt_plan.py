@@ -51,26 +51,30 @@ def choose_profile(accounts: ChatGPTAccounts, profile_id: str | None):
 
 
 def tool_round_trip(endpoint: Endpoint, model: str) -> dict:
-    history = [Message("system", "Answer only with JSON of the form {\"item\": str, \"colour\": str}."),
-               Message("user", "Use read_evidence to find the colour of item-007.")]
+    requested_item = "item-007"
+    history = [Message("system", 'Answer only with JSON of the form {"item": str, "colour": str}.'),
+               Message("user", f"Use read_evidence to find the colour of {requested_item}.")]
     turn = complete_with_tools(endpoint, model, history, tools=[READ_EVIDENCE])
     if not turn.tool_calls:
         return {"tool": "not_called", "text_chars": len(turn.result.text)}
-    outputs = []
-    for call in turn.tool_calls:
-        try:
-            item = json.loads(call.arguments_json).get("item")  # the caller validates arguments
-        except (ValueError, AttributeError):
-            item = None
-        colour = EVIDENCE.get(item, "unknown") if isinstance(item, str) else "unknown"
-        outputs.append(ToolOutput(call.id, json.dumps({"colour": colour})))
-    final = complete_with_tools(endpoint, model, [*history, turn, *outputs], tools=[READ_EVIDENCE])
+    if not turn.clean or len(turn.tool_calls) != 1:
+        return {"tool": "invalid_call", "calls": len(turn.tool_calls)}
+    (call,) = turn.tool_calls
+    try:
+        arguments = json.loads(call.arguments_json)
+    except ValueError:
+        arguments = None
+    if call.name != READ_EVIDENCE.name or arguments != {"item": requested_item}:
+        return {"tool": "invalid_call", "calls": 1}
+    evidence = {"colour": EVIDENCE[requested_item]}
+    output = ToolOutput(call.id, json.dumps(evidence))
+    final = complete_with_tools(endpoint, model, [*history, turn, output], tools=[READ_EVIDENCE])
     try:
         answer = json.loads(final.result.text)
-        shape = isinstance(answer, dict) and answer == {"item": "item-007", "colour": "blue"}
     except ValueError:
-        shape = False
-    return {"tool": "called", "calls": len(turn.tool_calls), "second_turn_clean": final.clean, "json_ok": shape}
+        answer = None
+    return {"tool": "called", "calls": 1, "second_turn_clean": final.clean and not final.tool_calls,
+            "json_ok": answer == {"item": requested_item, **evidence}}
 
 
 def stop_exercise(endpoint: Endpoint, model: str) -> dict:

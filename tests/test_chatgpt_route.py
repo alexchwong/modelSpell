@@ -411,6 +411,23 @@ def test_streamed_namespace_conflict_is_refused(chatgpt_fake, ep):
         complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)
 
 
+@pytest.mark.parametrize("conflict", [None, "call_id", "arguments"])
+def test_empty_terminal_output_reconciles_done_call(chatgpt_fake, ep, conflict):
+    events = F().call_events()
+    events[-1]["response"]["output"] = []
+    if conflict == "call_id":
+        events[1]["item"]["call_id"] = "different_call"
+    if conflict == "arguments":
+        events[2]["delta"] = '{"key":"008"}'
+    chatgpt_fake.responses = [events]
+    if conflict is not None:
+        with pytest.raises(ResponseFormatError, match=conflict):
+            complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)
+    else:
+        turn = complete_with_tools(ep, "gpt-test", "hi", tools=TOOLS)
+        assert turn.clean and [call.id for call in turn.tool_calls] == ["call_1"]
+
+
 def test_invalid_terminal_output_raises_package_error(chatgpt_fake, ep):
     events = F().text_events()
     events[-1]["response"]["output"] = 1

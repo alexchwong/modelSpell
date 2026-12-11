@@ -8,9 +8,43 @@ operation the calling thread is in. The lock is never held while caller code run
 """
 from __future__ import annotations
 
+from concurrent.futures import Future, TimeoutError as FutureTimeout
 from contextlib import contextmanager
 import socket
 import threading
+import time
+
+
+def _call_until(deadline, operation, *, cleanup=None):
+    """Wait for blocking OS I/O. The caller must keep any late mutation safe."""
+    result = Future()
+
+    def run():
+        try:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("operation deadline exceeded")
+            value = operation()
+        except BaseException as exc:
+            result.set_exception(exc)
+        else:
+            result.set_result(value)
+        finally:
+            if cleanup is not None:
+                cleanup()
+
+    worker = threading.Thread(target=run, daemon=True, name="modelspell-deadline-io")
+    try:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("operation deadline exceeded")
+        worker.start()
+    except BaseException:
+        if cleanup is not None:
+            cleanup()
+        raise
+    try:
+        return result.result(timeout=max(0, deadline - time.monotonic()))
+    except FutureTimeout:
+        raise TimeoutError("operation deadline exceeded") from None
 
 
 class CancelHandle:
@@ -61,8 +95,9 @@ class _Stop(Exception):
 class _Watch:
     """One complete() call's view of its handle (or of no handle: then it can never be cancelled)."""
 
-    def __init__(self, handle: CancelHandle | None):
+    def __init__(self, handle: CancelHandle | None, *, deadline: float | None = None):
         self._h = handle
+        self.deadline = deadline
         self._lock = handle._lock if handle is not None else threading.Lock()
         self._dups: list[socket.socket] = []
         self.sent = False          # a byte of the completion request may have been written
@@ -71,7 +106,8 @@ class _Watch:
         self._wake = threading.Event()  # set by cancel(): ends a retry backoff (0.4.0)
 
     def _cancelled(self) -> bool:
-        return self._h is not None and self._h._cancelled
+        return (self._h is not None and self._h._cancelled
+                or self.deadline is not None and time.monotonic() >= self.deadline)
 
     def __enter__(self) -> _Watch:  # the pre-send check
         with self._lock:
