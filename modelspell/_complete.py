@@ -5,13 +5,14 @@ The dispatch and the opt-in HTTP 429 retry loop (spec v9 §6.11) are shared with
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from dataclasses import dataclass
 from typing import Any, Callable, Literal, Mapping, Sequence
 
-from . import _http
+from . import _http, _plan
 from ._cancel import CancelHandle, _Stop, _Watch
 from ._json import _prepare_provider
-from ._routes import Acc, chat, lmstudio_native, responses
+from ._routes import Acc, chat, chatgpt_plan, lmstudio_native, make_result, responses
 from ._sse import iter_sse
 from ._timing import _COMPLETION_TIMEOUT, _MAX_RETRY_WAIT, _check_retry_wait, _check_timeout
 from ._types import KINDS, Endpoint, Message, ModelInfo, Result, RetryEvent
@@ -71,6 +72,9 @@ class _Route:
 
 def _route(kind: str, reasoning: str | None) -> _Route:
     """The one route-selection rule (spec §6.3), shared by complete(), supported_settings(), check_settings()."""
+    if kind == "chatgpt_plan":
+        m = chatgpt_plan
+        return _Route(m, m.FIELDS, m.RANGES, m.LABEL, m.HINT)
     if kind == "lmstudio" and reasoning == "off":
         m = lmstudio_native
         return _Route(m, m.FIELDS, m.RANGES, m.LABEL, "lmstudio_native")
@@ -87,6 +91,9 @@ def _check_kind_reasoning(kind: Any, reasoning: Any) -> _Route:
         raise ConfigError(f"reasoning must be None or one of {_REASONING}")
     if reasoning is not None and kind == "openai_compat":
         raise UnsupportedSetting("openai_compat has no reasoning control; pass backend fields via extra=")
+    if reasoning == "off" and kind == "chatgpt_plan":  # 0.4.2 §6.2: no guessed translation to "none"
+        raise UnsupportedSetting('reasoning="off" is not supported on the ChatGPT plan route; '
+                                 'use None, "low", "medium" or "high"')
     return _route(kind, reasoning)
 
 
@@ -100,6 +107,8 @@ def _supported(kind: str, route: _Route) -> frozenset[str]:
 
 
 def _unsupported_message(name: str, route: _Route) -> str:
+    if route.module is chatgpt_plan:  # 0.4.2 §6.2: no extra or alternate-route suggestion
+        return f"{name} is not supported on {route.label}"
     if route.module is responses:  # spec v7 §6.7.2 (M21-5): suggest reasoning="off" only where it helps
         if name in lmstudio_native.FIELDS:
             return (f'{name} is not supported on {route.label}; use reasoning="off", '
@@ -147,7 +156,7 @@ def _check_settings(kind: Any, reasoning: Any, settings: Mapping[str, Any], prov
 
 
 def supported_settings(
-    kind: Literal["lmstudio", "openrouter", "openai_compat"],
+    kind: Literal["lmstudio", "openrouter", "openai_compat", "chatgpt_plan"],
     reasoning: Literal["off", "low", "medium", "high"] | None = None,
 ) -> frozenset[str]:
     """Names of the generation settings modelSpell sends on the route for this kind and reasoning.
@@ -159,7 +168,7 @@ def supported_settings(
 
 
 def check_settings(
-    kind: Literal["lmstudio", "openrouter", "openai_compat"],
+    kind: Literal["lmstudio", "openrouter", "openai_compat", "chatgpt_plan"],
     *,
     reasoning: Literal["off", "low", "medium", "high"] | None = None,
     max_tokens: int | None = None,
@@ -235,6 +244,7 @@ def _check_completion_config(
     policy = _prepare_provider(provider)
     _check_timeout(timeout)
     _check_retry_limits(rate_limit_retries, max_retry_wait)
+    _check_plan_retries(endpoint.kind, rate_limit_retries)
     return route, model_id, info, policy
 
 
@@ -247,6 +257,13 @@ def _check_retry_limits(rate_limit_retries: Any, max_retry_wait: Any) -> None:
     if not (_int(rate_limit_retries) and 0 <= rate_limit_retries <= MAX_RATE_LIMIT_RETRIES):
         raise ConfigError(f"rate_limit_retries must be an int from 0 to {MAX_RATE_LIMIT_RETRIES}")
     _check_retry_wait(max_retry_wait)
+
+
+def _check_plan_retries(kind: Any, rate_limit_retries: int) -> None:
+    """0.4.2 §6.2, §6.5: the first plan adapter never retries inference."""
+    if kind == "chatgpt_plan" and rate_limit_retries != 0:
+        raise UnsupportedSetting("rate_limit_retries must be 0 on the ChatGPT plan route; "
+                                 "plan requests are never retried")
 
 
 def _check_on_retry(on_retry: Any) -> None:
@@ -319,6 +336,43 @@ def _dispatch(call: _http.Call, data: bytes, headers, *, cancel, transport: str,
                 and watch.cancelled_before_commit()):
             raise _cancelled(call, acc, watch) from None
         raise
+
+
+def _plan_dispatch(endpoint: Endpoint, model_id: str, data: bytes, *, cancel, timeout: float,
+                   idle_timeout: float | None, on_text, on_reasoning, parse) -> Any:
+    """0.4.2 §6.2–§6.5: credentials only after complete validation, then one streamed request.
+
+    A pre-cancelled call never touches credentials. Auth traffic is not the inference request, so a
+    cancellation during renewal reports sent=False. Sign-out cancels in-flight requests through the
+    internal handle registered with the profile's manager.
+    """
+    profile = endpoint.profile
+    if cancel is not None and cancel.cancelled:
+        raise _plan_cancelled(model_id)
+    inner = CancelHandle()
+    with (cancel._link(inner) if cancel is not None else nullcontext()):
+        _plan.register_inflight(profile, inner)
+        try:
+            try:
+                token = _plan.credentials(profile, inner)
+            except Cancelled:
+                raise _plan_cancelled(model_id) from None
+            call = _http.Call(url=_plan._resolve_url(_plan.RESPONSES_URL), key=token, timeout=timeout,
+                              model=model_id, route=chatgpt_plan.HINT,
+                              idle_timeout=float(idle_timeout) if idle_timeout is not None else None)
+            result = _dispatch(call, data, None, cancel=inner, transport=chatgpt_plan.TRANSPORT, on_text=on_text,
+                               on_reasoning=on_reasoning, retry=_Retry(0, 0.0, None),
+                               parse=lambda response, acc, watch: parse(call, response, acc, watch))
+        finally:
+            _plan.unregister_inflight(profile, inner)
+    _plan.note_turn(profile, model_id)
+    return result
+
+
+def _plan_cancelled(model_id: str) -> Cancelled:
+    exc = Cancelled("cancelled before sending")
+    exc.partial, exc.sent = make_result(chatgpt_plan.TRANSPORT, finish_reason="cancelled"), False
+    return exc
 
 
 def _cancelled(call: _http.Call, acc: Acc, watch: _Watch) -> Cancelled:
@@ -402,12 +456,21 @@ def complete(
         _check_timeout(idle_timeout)
     if extra is not None and (not isinstance(extra, Mapping) or {"model", "stream"} & set(extra)):
         raise ConfigError("extra must be a mapping without the keys 'model' or 'stream'")
+    if endpoint.kind == "chatgpt_plan" and extra:  # 0.4.2 §6.2: no unrestricted request overrides
+        raise UnsupportedSetting("extra is not supported on the ChatGPT plan route")
     if any(cb is not None and not callable(cb) for cb in (on_text, on_reasoning)):
         raise ConfigError("on_text and on_reasoning must be None or callable")
     if cancel is not None and not isinstance(cancel, CancelHandle):
         raise ConfigError("cancel must be None or a CancelHandle")
     _check_on_retry(on_retry)
     messages = _messages(input)
+    if endpoint.kind == "chatgpt_plan":
+        body = chatgpt_plan.build_body(messages, model_id, reasoning=reasoning)
+        return _plan_dispatch(
+            endpoint, model_id, _http.encode(body), cancel=cancel, timeout=timeout, idle_timeout=idle_timeout,
+            on_text=on_text, on_reasoning=on_reasoning,
+            parse=lambda call, response, acc, watch: chatgpt_plan.parse_stream(
+                iter_sse(call, response, watch), acc, call, response))
     key = endpoint._resolve_key()
     if endpoint.kind == "openrouter" and not key:
         raise AuthError(f"no API key: set api_key or the {endpoint.api_key_env} environment variable")

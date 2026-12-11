@@ -4,7 +4,7 @@ from __future__ import annotations
 import urllib.parse
 from typing import Any
 
-from . import _http
+from . import _http, _plan
 from ._timing import _check_timeout
 from ._types import Endpoint, ModelInfo, Pricing, ProviderInfo
 from .errors import AuthError, ConfigError, ResponseFormatError, UnsupportedOperation
@@ -51,7 +51,35 @@ def _call(endpoint: Endpoint, url: str, timeout: float, route: str | None = None
     return _http.Call(url=url, key=endpoint._resolve_key(), timeout=timeout, route=route)
 
 
+def _plan_models(endpoint: Endpoint, timeout: float) -> list[ModelInfo]:
+    """0.4.2 §6.1: the selected account's catalog, in service order. Requires plan permission."""
+    _check_timeout(timeout)
+    token = _plan.credentials(endpoint.profile, None)
+    call = _http.Call(url=_plan._resolve_url(_plan.MODELS_URL), key=token, timeout=timeout, route="chatgpt_plan")
+    doc = _http.get_json(call, None)
+    rows = doc.get("models") if isinstance(doc, dict) else None
+    if not isinstance(rows, list):
+        raise call.error(ResponseFormatError, "unexpected ChatGPT model catalog: expected a models list", status=200)
+    out: list[ModelInfo] = []
+    seen: set[str] = set()
+    valid = 0
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("slug"), str) or not row["slug"] \
+                or not isinstance(row.get("visibility"), str):
+            continue
+        valid += 1
+        if row["visibility"] != "list" or row["slug"] in seen:
+            continue
+        seen.add(row["slug"])
+        out.append(_model(row["slug"], row, name=_str(row.get("display_name"))))
+    if rows and not valid:
+        raise call.error(ResponseFormatError, "unexpected ChatGPT model catalog: no valid model rows", status=200)
+    return out  # service order; no sorting, prices or capability guesses
+
+
 def list_models(endpoint: Endpoint, *, timeout: float = 15.0) -> list[ModelInfo]:
+    if endpoint.kind == "chatgpt_plan":
+        return _plan_models(endpoint, timeout)
     out: list[ModelInfo] = []
     if endpoint.kind == "openrouter":
         doc = _http.get_json(_call(endpoint, f"{endpoint.base_url}/models", timeout), endpoint.headers)

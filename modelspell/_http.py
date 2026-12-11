@@ -41,10 +41,13 @@ class Call:
     model: str | None = None
     route: str | None = None  # "responses" | "lmstudio_native" | None
     idle_timeout: float | None = None  # streaming: longest wait between data events (comments do not count)
+    secrets: tuple[str, ...] = field(default=(), repr=False)  # 0.4.2: other values to redact (OAuth)
 
     def redact(self, text: Any) -> str:
         text = str(text)
-        return text.replace(self.key, "***") if self.key else text
+        for secret in sorted({s for s in (self.key, *self.secrets) if s}, key=len, reverse=True):
+            text = text.replace(secret, "***")
+        return text
 
     def error(self, cls: type[ModelSpellError], message: str, *, limit: int = 1000,
               body: Any = None, **kw: Any) -> ModelSpellError:
@@ -195,10 +198,15 @@ def _http_error(call: Call, exc: urllib.error.HTTPError) -> ModelSpellError:
         body = ""
     finally:
         exc.close()
+    if call.route in ("chatgpt_plan", "chatgpt_auth") and not 300 <= code < 400:  # 0.4.2 §6.5, §6.6
+        from ._routes import chatgpt_plan
+        return chatgpt_plan.http_error(call, code, body, exc.headers)
     if 300 <= code < 400:
         location = (exc.headers.get("Location") if exc.headers else None) or "<no Location header>"
         msg = (f"endpoint redirected (HTTP {code}) from {call.url} to {location}; "
                "redirects are not followed — set base_url to the final URL")
+        if call.route in ("chatgpt_plan", "chatgpt_auth"):  # fixed destinations: never suggest another URL
+            msg = f"endpoint redirected (HTTP {code}) from {call.url}; redirects are not followed"
         return call.error(BackendError, msg, status=code, body=body)
     if code in (401, 403):
         error = call.error(AuthError, f"authentication failed (HTTP {code}) for {call.url}: "

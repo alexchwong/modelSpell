@@ -39,3 +39,20 @@ def test_release_shell_blocks_parse():
         # GitHub expressions are substituted before the runner invokes bash.
         script = re.sub(r"\$\{\{.*?\}\}", "test-value", "\n".join(lines))
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+def test_ci_requires_chatgpt_extra_on_linux_and_keeps_base_checks():
+    workflow = (ROOT / ".github/workflows/tests.yml").read_text()
+    assert "extras='dev,chatgpt'" in workflow and "extras='dev'" in workflow
+    assert "MODELSPELL_REQUIRE_CHATGPT_EXTRA: ${{ runner.os == 'Linux' && '1' || '' }}" in workflow
+    assert "build_release.py --smoke --smoke-extra" in workflow
+    assert "else .venv/bin/python scripts/build_release.py --smoke; fi" in workflow
+    for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "secrets."):
+        assert name not in workflow
+    for block in workflow.split("        run: |\n")[1:]:
+        lines = []
+        for line in block.splitlines():
+            if line and not line.startswith("          "):
+                break
+            lines.append(line[10:])
+        script = re.sub(r"\$\{\{.*?\}\}", "test-value", "\n".join(lines))
+        subprocess.run(["bash", "-n"], input=script, text=True, check=True)

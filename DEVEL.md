@@ -1,7 +1,8 @@
 # Developer guide
 
 This file is for repository maintenance. Library usage is documented in `README.md`; the
-behavioural contract is `docs/modelspell_v1_spec_v9.md`; agent operating rules are in
+behavioural contract is `docs/modelspell_v1_spec_v9.md`, with the 0.4.2 ChatGPT plan route specified by
+`docs/modelspell_0.4.2_chatgpt_plan_spec_v1.1.md` (which supersedes v9 only where it says so); agent operating rules are in
 `.clinerules`. Nothing in this guide, `.clinerules`, `tests/`, `ui/`, `scripts/`, `examples/`
 or `docs/` ships in the release wheel.
 
@@ -12,7 +13,7 @@ From the repository root:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e '.[dev]'
+python -m pip install -e '.[dev]'            # add ,chatgpt to run the ChatGPT plan tests (Linux)
 
 python -m pytest -m "not live"   # offline suite; never makes live provider calls
 python -m ui                     # developer test UI in your browser
@@ -36,14 +37,17 @@ python scripts/build_release.py --smoke   # build, verify and smoke-test the rel
 |---|---|---|
 | `modelspell/` | yes | The library. Import name `modelspell`; distribution name `modelSpell`. |
 | `modelspell/_version.py` | yes | Single source of the version (`__version__ = "X.Y.Z"`). |
+| `modelspell/chatgpt.py` | yes | 0.4.2 public submodule: ChatGPT sign-in, storage, renewal, sign-out. The only module that may load the optional packages, and only inside functions. |
+| `modelspell/_plan.py`, `modelspell/_routes/chatgpt_plan.py` | yes | Standard-library profile handle, plan errors and fixed destinations; the dedicated plan Responses route. |
 | `pyproject.toml`, `README.md`, `LICENSE` | metadata | Packaging, wheel description, MIT license. |
 | `tests/` | no | Offline suite, fixtures (including the test TLS certificate in `tests/fixtures/tls/`), golden request bodies, opt-in live suite, and the LM Studio probe diagnostic (`tests/probe_lmstudio.py`). |
 | `ui/` | no | Developer test UI (`python -m ui`) and the owner-check battery (`ui/owner_checks.py`). |
 | `scripts/build_release.py` | no | Builds and verifies the release wheel. |
 | `scripts/smoke_installed.py` | no | Smoke test run against an installed wheel (K3, `--smoke`). |
+| `scripts/smoke_installed_chatgpt.py` | no | Smoke test of the installed wheel with its `chatgpt` extra (`--smoke-extra`, 0.4.2 A02). |
 | `scripts/verify_provider_refactor.py`, `scripts/provider_live.py` | no | Optional specialized OpenRouter live diagnostics and report triage; not publication prerequisites. |
-| `examples/` | no | Basic LM Studio use and OpenRouter batch selection. |
-| `docs/` | no | Spec v9, the OpenRouter provider refactor v6, superseded specs v6–v8 and design history. |
+| `examples/` | no | Basic LM Studio use, OpenRouter batch selection and the ChatGPT plan exercise (`chatgpt_plan.py`). |
+| `docs/` | no | Spec v9, the 0.4.2 ChatGPT plan spec v1.1, the OpenRouter provider refactor v6, superseded specs v6–v8 and design history. |
 | `.clinerules` | no | Agent operating rules; process detail lives in this guide. |
 | `.gitattributes` | no | Line-ending policy (`* text=auto eol=lf`). |
 | `.github/workflows/` | no | `tests.yml` (push, PR) and `release.yml` (push to `main`). |
@@ -57,11 +61,19 @@ or the UI. `build_release.py` verifies the wheel contains exactly `modelspell/**
 
 Changes under `modelspell/` must keep these; tests enforce most of them.
 
-- **Standard library only.** No runtime dependencies (K5).
+- **Standard library only in the base.** No runtime dependencies (K5). The single exception is the
+  documented optional submodule `modelspell/chatgpt.py`, which may import `jwt`, `oauthlib`,
+  `keyring` and `secretstorage`, only inside functions, only from the `chatgpt` extra. K5 enforces
+  all three conditions; the wheel's METADATA may carry only extra-conditional requirements.
 - **No side effects.** No printing, logging, file I/O, network at import, or module-level mutable
   state (§2, K2). This is why the version lives in a `.py` file rather than a text file read at
-  import, and why the UI lives outside the package.
-- **One HTTP request per `complete()` or `complete_with_tools()` call by default.** The only
+  import, and why the UI lives outside the package. Importing `modelspell.chatgpt` is equally inert;
+  its state directory and Secret Service are touched only by explicitly invoked `ChatGPTAccounts`
+  operations and by authorized `chatgpt_plan` dispatch, never by base imports, legacy routes or
+  offline preflight.
+- **One HTTP request per `complete()` or `complete_with_tools()` call by default.** On
+  `chatgpt_plan`, a necessary token renewal may precede the one inference request; it never
+  authorizes replaying a model request, and plan inference retries are always zero. The only
   retry is the opt-in HTTP 429 loop in `_complete._post` (spec v9 §6.11): it retries only an
   error carrying `_http.py`'s private transport-429 marker, resends the bytes encoded once, and
   waits through `_Watch.pause`. No route or streaming fallback, no redirect following; requests
@@ -75,8 +87,13 @@ Changes under `modelspell/` must keep these; tests enforce most of them.
   `CancelHandle` never holds its lock while caller code runs.
 - **Every exception the package raises is built through `Call.error()` in `_http.py`**, which
   redacts the key before truncating. Low-level failures are raised `from None` (§9.3, E5).
-- **The public API is exactly `modelspell.__all__`** (K1). Field changes to public dataclasses
-  update the spec and the K1 snapshot together.
+- **The public API is exactly `modelspell.__all__`** (K1), plus the documented submodule
+  `modelspell.chatgpt` and its `__all__` (0.4.2). Field changes to public dataclasses update the
+  spec and the K1 snapshot together.
+- **ChatGPT plan destinations are fixed** (`https://api.openai.com/v1`, `https://auth.openai.com`).
+  Tests reach the synthetic server only through the private `modelspell._plan._resolve_url` seam
+  and the private Secret Service seams in `modelspell.chatgpt`; never add a public host, JWKS,
+  insecure-transport or token-getter override to simplify a test.
 
 ### Overloaded `provider` terminology
 
@@ -128,6 +145,16 @@ remain required; no connection-error retries are added.
 
 Consumer integration tests for scriptSpell or AgentWiz are optional downstream live or
 offline tests, not modelSpell publication prerequisites.
+
+**ChatGPT plan tests (0.4.2, A01–A21).** `tests/test_chatgpt_preflight.py` runs on the base
+install (it builds profiles from a synthetic session-mode registration) and checks the endpoint,
+settings and optional-import boundary in subprocesses that block the optional packages.
+`tests/test_chatgpt_auth.py` and `tests/test_chatgpt_route.py` need the `chatgpt` extra and use
+`tests/chatgpt_fake.py`: one loopback server standing in for both OpenAI origins, generated RSA
+signing keys, invented identities and a fake Secret Service (in memory, or a JSON file for the
+cross-process rotation test, which uses separate processes). They skip visibly without the extra;
+with `MODELSPELL_REQUIRE_CHATGPT_EXTRA=1` (set on the Ubuntu CI jobs) a missing extra fails
+instead. Nothing in these fixtures was captured from a live account.
 
 **Cancellation tests** order stages with hooks, never sleeps: events the fake sets when it reaches
 a stage (`server.reached`, `server.hold_event(i)`), and events set by patched standard-library
@@ -223,6 +250,24 @@ It uses the LM Studio live variables, or `--url` and `--model`; `--help` lists t
 **Fixtures.** `tests/fixtures/README.md` holds the capture procedure and the coverage table. All
 current fixtures are synthetic. When you capture a real response, check it for your key
 (`grep -cF "$OPENROUTER_API_KEY" <file>` must print 0) and add a row with backend, version and date.
+
+### ChatGPT plan live acceptance (0.4.2 L01–L06)
+
+Run only after the owner authorizes use of their account, with non-sensitive synthetic inputs, on
+native Linux and then Windows 11 with WSL2 (the browser returns to the WSL2 listener; opening the
+printed URL manually is an allowed fallback, binding publicly or disabling security is not). For
+each platform install the same checksummed committed wheel with its extra, record the exact
+dependency versions, keep `OPENAI_API_KEY` and `OPENROUTER_API_KEY` unset, and start from a fresh
+test `state_dir` (never delete the owner's normal credentials). Then run
+`python examples/chatgpt_plan.py --state-dir <fresh private dir> [--storage session]` and follow its
+prompts: sign-in and consent (L01), catalog and a plain request without callbacks (L02), the
+read-only `read_evidence` round trip with a locally checked JSON answer (L03), callbacks and Stop
+(L04), restart reuse and sign-out (L05; renewal is recorded as not run unless its timing allowed it).
+Record per platform and storage mode: commit, wheel SHA-256, Python/OS/WSL versions, dependency
+versions, storage backend, selected model, route, tool outcome, completion and cancellation status
+and sanitized error codes, with no tokens or account identifiers (L06). Do not exhaust the plan's
+allowance to test quota handling; the offline faults cover it. A missing host, secure store, grant
+or model is recorded as blocked or not run, never passed.
 
 ## Owner checks
 
@@ -370,11 +415,18 @@ pinning an old interpreter patch. Explicit macOS image labels make OS-image migr
 
 Each job has a 20-minute timeout, creates `.venv` with the selected Python, installs
 `-e '.[dev]'` using `.venv/bin/python -m pip`, and runs `.venv/bin/python -m pytest -m "not live"`.
+The Ubuntu jobs install `-e '.[dev,chatgpt]'` and set `MODELSPELL_REQUIRE_CHATGPT_EXTRA=1`, so the
+ChatGPT plan tests are required there, never silently skipped; the macOS jobs keep the base install,
+so the legacy suite and the base-wheel smoke also run without the extra. CI holds no ChatGPT
+credentials, OAuth session, OpenAI key or OpenRouter key; installing dependencies is not inference.
 Skip reasons remain visible (`-rs` in the pytest configuration). In particular, a skipped
 `held_connect` fixture means connect-stage cancellation was not verified on that runner;
 do not treat it as a pass or add blanket macOS skips. CI explicitly excludes live tests, even if credentials are present.
 
-Each job also runs `.venv/bin/python scripts/build_release.py --smoke` as a required step.
+Each job also runs `.venv/bin/python scripts/build_release.py --smoke` as a required step; the
+Ubuntu jobs run `scripts/build_release.py --smoke --smoke-extra`, which also installs the same
+built wheel with its resolved `chatgpt` extra into a second clean venv and drives the synthetic
+sign-in, discovery, plain, tool and sign-out flow, printing the dependency versions as provenance.
 This verifies the committed wheel and its clean-venv installation even if the suite's K3/K7
 test skips because wheel building is unavailable; build failures fail the job instead.
 The release workflow waits for all four test jobs and checks out the same `main` commit
@@ -386,7 +438,8 @@ There are exactly two testing categories:
 
 - **Offline:** unit and simulated-server tests, packaging verification, installed-wheel smoke
   tests, and tests of release tooling. Run `.venv/bin/python -m pytest -m "not live"`
-  and `.venv/bin/python scripts/build_release.py --smoke`.
+  and `.venv/bin/python scripts/build_release.py --smoke --smoke-extra` (the extra smoke resolves
+  the `chatgpt` dependencies from the package index).
 - **Live:** tests against real backends, including discovery, settings, streaming, cancellation
   and tool round trips. Configure the variables described above and run
   `.venv/bin/python -m pytest -m live -s`. Existing completed live results may be reused

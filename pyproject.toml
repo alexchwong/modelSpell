@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "modelSpell"            # display/distribution name; import name is `modelspell`
 dynamic = ["version"]          # single source: modelspell/_version.py
-description = "Dependency-free client for LM Studio, OpenRouter and OpenAI-compatible model servers"
+description = "Dependency-free client for LM Studio, OpenRouter and OpenAI-compatible model servers, with optional ChatGPT plan sign-in"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -14,6 +14,8 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest"]
+# Optional ChatGPT plan sign-in (modelspell.chatgpt). The base install stays dependency-free.
+chatgpt = ["oauthlib>=3.2.2,<5", "PyJWT[crypto]>=2.8,<3", "keyring>=25,<26"]
 
 [project.urls]
 Source = "https://github.com/alexchwong/modelSpell"

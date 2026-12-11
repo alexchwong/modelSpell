@@ -10,7 +10,7 @@ modelSpell is a **controlled adaptation** of the completion client in [NEL](http
 
 Install from a [GitHub release](https://github.com/alexchwong/modelSpell/releases). Choose the version you want and copy the exact URL-and-SHA-256-pinned requirement from its **Install** notes into your downstream `pyproject.toml` or requirements file. Each release attaches one wheel.
 
-The wheel contains only the library; it has no dependencies and needs no build step. Releases are the supported install channel; installing from an arbitrary commit is unsupported. `modelspell.__version__` reports the installed version. Licensed under MIT (`LICENSE`).
+The wheel contains only the library; it has no dependencies and needs no build step. The optional [ChatGPT plan](#chatgpt-plan-optional) sign-in needs the `chatgpt` extra (`oauthlib`, `PyJWT[crypto]`, `keyring`): append `[chatgpt]` to the requirement, for example `modelSpell[chatgpt] @ <release wheel URL>`. Nothing is ever installed automatically. Releases are the supported install channel; installing from an arbitrary commit is unsupported. `modelspell.__version__` reports the installed version. Licensed under MIT (`LICENSE`).
 
 Development, tests, the developer test UI and the release process are described in [`DEVEL.md`](DEVEL.md).
 
@@ -28,7 +28,7 @@ from modelspell import (
 )
 ```
 
-- `Endpoint(kind, base_url=None, api_key=None, api_key_env=None, headers=None)` — `kind` is `"lmstudio"`, `"openrouter"` or `"openai_compat"`. `base_url` is the OpenAI-compatible root **including `/v1`** (defaults: `http://localhost:1234/v1`, `https://openrouter.ai/api/v1`; required for `openai_compat`). OpenRouter's `api_key_env` defaults to `OPENROUTER_API_KEY`.
+- `Endpoint(kind, base_url=None, api_key=None, api_key_env=None, headers=None, profile=None)` — `kind` is `"lmstudio"`, `"openrouter"`, `"openai_compat"` or (0.4.2) `"chatgpt_plan"`; `profile` is only for `chatgpt_plan` (see [ChatGPT plan](#chatgpt-plan-optional)). `base_url` is the OpenAI-compatible root **including `/v1`** (defaults: `http://localhost:1234/v1`, `https://openrouter.ai/api/v1`; required for `openai_compat`). OpenRouter's `api_key_env` defaults to `OPENROUTER_API_KEY`.
 - `complete(endpoint, model: str | ModelInfo, input, *, reasoning=None, max_tokens=None, temperature=None, top_p=None, top_k=None, min_p=None, repetition_penalty=None, presence_penalty=None, frequency_penalty=None, seed=None, stop=None, provider=None, extra=None, timeout=900.0, on_text=None, on_reasoning=None, cancel=None, rate_limit_retries=0, max_retry_wait=30.0, on_retry=None, idle_timeout=None) -> Result` — `input` is a string or a list of `Message` / `{"role", "content"}` dicts. Generation settings and `provider` set to `None` are omitted. Supported zero values are sent. Passing either callback streams the response; the returned `Result` is the same either way. The sampling arguments are described under [Generation settings](#generation-settings).
 - `check_completion(endpoint, model, *, <generation settings>, provider=None, timeout=900.0, rate_limit_retries=0, max_retry_wait=30.0, idle_timeout=None) -> None` — offline preflight for ordinary completions.
 - `complete_with_tools(endpoint, model, input, *, tools, ...) -> ToolTurn` and `check_tool_request(kind, *, tools, ...) -> None` — client-executed function calling; see [Tool calling](#tool-calling).
@@ -48,6 +48,7 @@ from modelspell import (
 | `lmstudio` | `off` | `lmstudio_native` | `{base_url minus /v1}/api/v1/chat` |
 | `openrouter` | any | `chat_completions` | `{base_url}/chat/completions` (`off` → `{"effort": "none"}`) |
 | `openai_compat` | `None` only | `chat_completions` | `{base_url}/chat/completions` |
+| `chatgpt_plan` | `None`, `low`, `medium`, `high` | `responses` | `https://api.openai.com/v1/responses` (fixed; always streamed on the wire) |
 
 One `complete()` call makes exactly one HTTP request by default: no retries unless you opt in to [HTTP 429 recovery](#http-429-recovery), no route fallback, no streaming→non-streaming fallback. `reasoning` on `openai_compat`, `provider` on non-OpenRouter kinds, and any sampling argument a route does not send raise `UnsupportedSetting`.
 
@@ -211,6 +212,35 @@ These are two separate model turns. Inspect `follow_up` for text, more calls or 
 - `on_retry` receives `RetryEvent(attempt, next_attempt, delay, status)` before each wait. The event reports a scheduled retry, which cancellation can stop before it is sent. Exceptions from the callback propagate and end the call.
 - With paid-request budgets, reserve up to `1 + rate_limit_retries` attempts per call. A retry may recover a temporary admission failure; it says nothing about whether the limit is shared capacity or your account.
 
+## ChatGPT plan (optional)
+
+Since 0.4.2 a local application can use the owner's ChatGPT subscription through OpenAI's *Sign in with ChatGPT* open-source flow, after the owner explicitly authorizes it in the browser. It needs `modelSpell[chatgpt]`. The public auth module is `modelspell.chatgpt`; importing it touches no file, keyring, browser or network.
+
+```python
+from modelspell import Endpoint, complete, list_models
+from modelspell.chatgpt import ChatGPTAccounts
+
+with ChatGPTAccounts("agentSpell", state_dir=private_config_dir, storage="secure") as accounts:
+    attempt = accounts.start_sign_in()          # binds 127.0.0.1 first; the URL is sensitive
+    attempt.open_browser()                      # or show attempt.authorization_url for manual opening
+    profile = attempt.wait()                    # validates identity and grant; never switches accounts
+    if not accounts.status(profile).plan_access_granted:
+        ...                                     # signed in, but plan usage not granted: stop here
+    endpoint = Endpoint(kind="chatgpt_plan", profile=profile)
+    models = list_models(endpoint)              # this account's catalog, in service order
+    result = complete(endpoint, models[0].id, "Reply with a short greeting.")
+```
+
+- **Accounts.** `ChatGPTAccounts(app_name, *, state_dir, storage="secure")` is owned by the caller; there is no global active account. `list_profiles()`, `start_sign_in(profile=None, label=None, reconsent=False)`, `status(profile)`, `sign_out(profile, timeout=15)` and `close()`. A `ChatGPTProfile` is an opaque, unpicklable handle with no token access; keep its `id` in private settings and match it against `list_profiles()` after a restart. Two registrations sharing an email stay separate.
+- **Storage.** `secure` keeps each registration's credentials as one Linux Secret Service item (no plaintext, null or fallback keyring). If it is unavailable or locked, `ChatGPTAuthError(reason="secure_storage_unavailable")`; the caller may explicitly offer a new manager with `storage="session"`, which keeps credentials in memory only (a restart needs a new sign-in). Non-secret registration metadata lives under `state_dir/modelspell-chatgpt/` (mode 0700).
+- **Status.** `ChatGPTStatus.credential_state` is one of `CREDENTIAL_STATES`: `signed_out`, `identity_only`, `ready`, `renewal_needed`, `renewal_uncertain`, `reauthorization_required`, `secure_storage_unavailable`, `incomplete_sign_out`. "Signed in", "plan permission granted", "models retrieved" and "a model turn completed" are separate facts; `status()` is local and does not prove current remote eligibility.
+- **Renewal** happens only when needed, under a per-registration in-process and cross-process lock, so concurrent processes use one rotated token. An interrupted or ambiguous rotation never reuses the old refresh token; it reports `renewal_uncertain` and needs `start_sign_in(profile=...)`.
+- **Sign-out** stops local use at once, then tries remote revocation and credential deletion within `timeout`. `SignOutResult` reports `local_cleared`, `restart_safe` and `remote_confirmed` independently. If cleanup is incomplete, retry `sign_out()` (also on the listed inactive profile after a restart) and revoke access at <https://chatgpt.com/settings/usage>. Uninstalling or downgrading modelSpell does not revoke anything.
+- **Settings.** `supported_settings("chatgpt_plan")` is `{"reasoning"}` (`low`, `medium`, `high`; `"off"` is refused). Every sampling setting and `max_tokens` is refused: **this route offers no output-token cap**. `provider`, nonempty `extra`, `api_key`, `api_key_env`, `headers`, another `base_url` and `rate_limit_retries` other than 0 are refused before any I/O. `Message(role="system")` is sent as a developer message. Requests always use `store: false` and `stream: true`; with no callbacks the stream is buffered into a normal `Result`.
+- **Tools.** `complete_with_tools()` offers your functions inside one fixed `modelspell` namespace with `strict: false`, so your schemas are sent unchanged. Replay is bound to the profile's registration, identity and session generation: a turn from another account, another manager, or before a sign-out or reauthorization is refused before sending. Token renewal within a session keeps replay valid.
+- **Failures.** Only a completed response succeeds. Incomplete, failed, interrupted or malformed responses raise `ChatGPTRequestError` (a `BackendError`) with a stable `reason` (`usage_limit`, `temporarily_unavailable`, `not_eligible`, `unsupported_capability`, `model_unavailable`, `policy_restricted`, `incomplete`, `interrupted`, …) and safe `code`, `param` and `request_id`; its `partial` is for display only and never replayable. Session, permission and credential problems raise `ChatGPTAuthError` (an `AuthError`). Nothing is retried, and nothing falls back to an API key, OpenRouter, another account or another model. Usage, cost and pricing stay unknown unless reported; a subscription does not make a request free.
+- **Limits.** Text and caller-executed function tools only. Supported platforms to qualify are native Linux and Windows 11 with WSL2; native Windows and macOS are not claimed. `store: false` is a request setting, not a retention guarantee. A profile is an API separation, not a sandbox: keep the manager and `state_dir` out of model-visible tools and file grants. Classify `chatgpt_plan` as a cloud route before sending private context.
+
 ## Behaviour you should know about
 
 **`extra` is a raw escape hatch.** The request bodies modelSpell builds are defaults. `extra` is merged last with a shallow `dict.update` and may override anything except `model` and `stream` (e.g. `max_tokens`, `reasoning`, the entire `provider` policy, `store`, `messages`/`input`). The ordinary preflights cover typed fields only. AgentWiz passes typed profile settings without forwarding user-configured `extra`. Its keys are not validated; overriding `messages`/`input` bypasses message validation and native flattening. Anything sent through `extra` is the caller's responsibility. `extra` never changes the route.
@@ -287,6 +317,7 @@ Guaranteed:
 - `repr(endpoint)` shows `api_key='***'`.
 - Every string modelSpell puts in an exception it raises (message, `BackendError.body`, URLs, reasons, `Location`) has the key replaced by `***`, redacted *before* truncation. HTTP/socket/decoding failures are raised `from None`, so unredacted causes don't appear in formatted tracebacks.
 - The key is sent only in the `Authorization` header of the one request to the configured URL.
+- (0.4.2, `chatgpt_plan`) The only file I/O is the explicitly invoked `modelspell.chatgpt` operations on its private `state_dir` (non-secret metadata only). Access, refresh and ID tokens, authorization codes, PKCE verifiers and callback query strings are redacted from the errors it raises; `repr` of profiles, endpoints, attempts and statuses shows no token, account identifier or email.
 
 Not guaranteed:
 - Exceptions raised by **your callbacks** propagate unchanged.

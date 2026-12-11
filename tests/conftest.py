@@ -459,3 +459,52 @@ def held_proxy(monkeypatch):
     yield make
     for proxy in made:
         proxy.close()
+
+
+# --- ChatGPT plan (0.4.2) --------------------------------------------------------------------------
+# The extra's tests skip visibly when its packages are absent, except where CI requires them
+# (MODELSPELL_REQUIRE_CHATGPT_EXTRA=1 on Ubuntu): there a missing extra fails instead of skipping.
+
+def require_chatgpt_extra() -> None:
+    import importlib.util
+    import os
+    missing = [m for m in ("jwt", "oauthlib", "keyring", "cryptography") if importlib.util.find_spec(m) is None]
+    if missing:
+        message = f"modelSpell[chatgpt] packages not installed: {missing}"
+        if os.environ.get("MODELSPELL_REQUIRE_CHATGPT_EXTRA") == "1":
+            pytest.fail(message)
+        pytest.skip(message)
+
+
+@pytest.fixture
+def chatgpt_fake(monkeypatch):
+    require_chatgpt_extra()
+    import chatgpt_fake as fakes
+    fake = fakes.FakeOpenAI()
+    fake.install(monkeypatch)
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
+@pytest.fixture
+def fake_keyring(monkeypatch):
+    require_chatgpt_extra()
+    import chatgpt_fake as fakes
+    backend = fakes.FakeKeyring()
+    fakes.install_keyring(monkeypatch, backend)
+    return backend
+
+
+@pytest.fixture
+def accounts(chatgpt_fake, fake_keyring, tmp_path):
+    from modelspell.chatgpt import ChatGPTAccounts
+    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "state") as manager:
+        yield manager
+
+
+@pytest.fixture
+def plan_profile(chatgpt_fake, accounts):
+    import chatgpt_fake as fakes
+    return fakes.sign_in(chatgpt_fake, accounts)

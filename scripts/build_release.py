@@ -4,7 +4,7 @@
 The wheel comes from a committed source tree, which defaults to HEAD, and contains the
 `modelspell/` package plus metadata and LICENSE. Usage (from the repository root):
 
-    python scripts/build_release.py [--output-dir dist] [--smoke] [--no-isolation]
+    python scripts/build_release.py [--output-dir dist] [--smoke] [--smoke-extra] [--no-isolation]
     python scripts/build_release.py --changed-since v0.1.0   # exit 1 if shipped files changed
 """
 from __future__ import annotations
@@ -93,6 +93,10 @@ def verify_wheel(wheel: Path, src: Path, version: str) -> None:
     for field in (f"Name: {DIST_NAME}", f"Version: {version}", "License-Expression: MIT"):
         if f"\n{field}\n" not in f"\n{metadata}":
             fail(f"wheel METADATA lacks '{field}'")
+    # 0.4.2: the base install stays dependency-free; every requirement belongs to an extra.
+    for line in metadata.splitlines():
+        if line.startswith("Requires-Dist:") and "extra ==" not in line:
+            fail(f"wheel METADATA has an unconditional requirement: {line}")
 
 
 def smoke(wheel: Path, src: Path, scratch: Path) -> None:
@@ -106,6 +110,19 @@ def smoke(wheel: Path, src: Path, scratch: Path) -> None:
         fail(f"smoke test did not import the installed wheel: {out}")
 
 
+def smoke_extra(wheel: Path, src: Path, scratch: Path) -> None:
+    """Install the same wheel with its `chatgpt` extra into another clean venv and run the extra's smoke."""
+    env_dir = scratch / "venv-chatgpt"
+    venv.EnvBuilder(with_pip=True).create(env_dir)
+    py = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    subprocess.run([py, "-m", "pip", "install", "-q", f"{wheel}[chatgpt]"], check=True)
+    out = subprocess.run([py, "-I", str(src / "scripts" / "smoke_installed_chatgpt.py")], cwd=scratch,
+                         check=True, capture_output=True, text=True).stdout
+    if str(env_dir) not in out:
+        fail(f"chatgpt smoke test did not import the installed wheel: {out}")
+    print(out.strip())
+
+
 def changed_since(tag: str) -> bool:
     git("rev-parse", "--verify", f"{tag}^{{commit}}")
     diff = subprocess.run(["git", "diff", "--quiet", f"{tag}..HEAD", "--", *PAYLOAD], cwd=ROOT)
@@ -117,6 +134,9 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, default=ROOT / "dist")
     parser.add_argument("--commit", default="HEAD", help="build this committed source tree")
     parser.add_argument("--smoke", action="store_true", help="install into a fresh venv and run the smoke test")
+    parser.add_argument("--smoke-extra", action="store_true",
+                        help="also install the wheel with its chatgpt extra (resolved from the package index) "
+                             "into another fresh venv and run the synthetic ChatGPT smoke test")
     parser.add_argument("--no-isolation", action="store_true",
                         help="build with the current environment's hatchling (offline builds)")
     parser.add_argument("--changed-since", metavar="TAG",
@@ -141,6 +161,8 @@ def main() -> None:
         verify_wheel(wheel, src, version)
         if args.smoke:
             smoke(wheel, src, scratch)
+        if args.smoke_extra:
+            smoke_extra(wheel, src, scratch)
         args.output_dir.mkdir(parents=True, exist_ok=True)
         target = args.output_dir / wheel.name
         # copy rather than replace: the temp dir may be on another filesystem

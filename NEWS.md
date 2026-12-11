@@ -1,5 +1,9 @@
 # NEWS
 
+## 0.4.2
+
+- Added optional ChatGPT sign-in, account-scoped sessions and subscription-backed text and function-tool responses.
+
 ## 0.4.1
 
 - `complete()` adds optional `idle_timeout` for streams stalled on keep-alives; `check_completion()` validates it offline.

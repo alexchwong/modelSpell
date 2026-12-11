@@ -17,7 +17,7 @@ from modelspell import (CancelHandle, Endpoint, Message, ModelInfo, Pricing, Pro
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FIELDS = {
-    Endpoint: ["kind", "base_url", "api_key", "api_key_env", "headers"],
+    Endpoint: ["kind", "base_url", "api_key", "api_key_env", "headers", "profile"],  # profile appended in 0.4.2
     Message: ["role", "content"],
     Usage: ["input_tokens", "output_tokens", "total_tokens", "reasoning_tokens", "cached_input_tokens",
             "cache_write_tokens"],
@@ -150,14 +150,51 @@ def test_k4_concurrency():
     assert shared._watches == set() and not shared.cancelled
 
 
+# 0.4.2: the one documented optional module and the only third-party packages it may load,
+# and only inside functions (never at import).
+OPTIONAL_MODULE = ROOT / "modelspell" / "chatgpt.py"
+OPTIONAL_PACKAGES = {"jwt", "oauthlib", "keyring", "secretstorage"}
+
+
 def test_k5_stdlib_only_and_no_urlopen():
     stdlib = set(sys.stdlib_module_names)
+    optional_seen = set()
     for path in (ROOT / "modelspell").rglob("*.py"):
         src = path.read_text()
         assert "urlopen(" not in src, path
-        for mod in re.findall(r"^\s*(?:import|from)\s+([\w.]+)", src, re.M):
-            if not mod.startswith(".") and mod != "modelspell":
-                assert mod.split(".")[0] in stdlib or mod == "__future__", (path, mod)
+        for indent, mod in re.findall(r"^(\s*)(?:import|from)\s+([\w.]+)", src, re.M):
+            if mod.startswith(".") or mod == "modelspell" or mod == "__future__":
+                continue
+            top = mod.split(".")[0]
+            if top in stdlib:
+                continue
+            assert path == OPTIONAL_MODULE and top in OPTIONAL_PACKAGES, (path, mod)
+            assert indent, f"{mod} must be imported lazily inside a function in {path.name}"
+            optional_seen.add(top)
+    assert optional_seen <= OPTIONAL_PACKAGES
+
+
+def test_k5_optional_dependencies_only_in_the_extra():
+    text = (ROOT / "pyproject.toml").read_text()
+    assert re.search(r"^dependencies = \[\]$", text, re.M)
+    extra = re.search(r"^chatgpt = \[(.*)\]$", text, re.M).group(1)
+    names = {re.split(r"[\[<>=]", item)[0] for item in re.findall(r'"([^"]+)"', extra)}
+    assert names == {"oauthlib", "PyJWT", "keyring"}
+
+
+def test_k1_public_chatgpt_submodule():
+    import modelspell.chatgpt as chatgpt
+    assert chatgpt.__all__ == ["ChatGPTAccounts", "ChatGPTProfile", "ChatGPTStatus", "SignInAttempt",
+                               "SignOutResult", "ChatGPTAuthError", "ChatGPTRequestError", "CREDENTIAL_STATES",
+                               "USAGE_SETTINGS_URL"]
+    assert issubclass(chatgpt.ChatGPTAuthError, modelspell.AuthError)
+    assert issubclass(chatgpt.ChatGPTRequestError, modelspell.BackendError)
+    assert [f.name for f in dataclasses.fields(chatgpt.SignOutResult)] == [
+        "local_cleared", "restart_safe", "remote_confirmed", "reason"]
+    assert [f.name for f in dataclasses.fields(chatgpt.ChatGPTStatus)] == [
+        "profile_id", "label", "signed_in", "plan_access_granted", "credential_state", "storage", "email", "name",
+        "sign_out_restart_safe", "last_turn_at", "last_turn_model"]
+    assert "chatgpt" not in modelspell.__all__ and not hasattr(modelspell, "ChatGPTAccounts")
 
 
 def test_version_single_source():
