@@ -24,7 +24,14 @@ For built-in ChatGPT subscription sign-in, use `modelSpell[chatgpt] @ RELEASE_WH
 chatgpt = ["modelSpell[chatgpt] @ RELEASE_WHEEL_URL#sha256=SHA256"]
 ```
 
-Users then install `your-app[chatgpt]`. Use a release that includes the ChatGPT API introduced in the 0.4.2 code. Check the release notes for available versions and platform evidence. The extra installs authentication and storage dependencies. Standard API-key calls, including calls to GPT models using an OpenAI API key, use the base library. See the [installation notes](../README.md#install).
+Users then install `your-app[chatgpt]`. If your application uses Hatchling, enable direct references in its `pyproject.toml`:
+
+```toml
+[tool.hatch.metadata]
+allow-direct-references = true
+```
+
+Use a release that includes the ChatGPT API introduced in the 0.4.2 code. Check the release notes for available versions and platform evidence. The extra installs authentication and storage dependencies. Standard API-key calls, including calls to GPT models using an OpenAI API key, use the base library. See the [installation notes](../README.md#install).
 
 ## Make a base library request
 
