@@ -1,6 +1,6 @@
 """Developer test UI for modelSpell. Not part of the library and never shipped in the wheel.
 
-Run from the repository root:  python -m ui [--port N] [--no-browser]
+Run from the repository root: python -m ui (see --help for options).
 
 Binds to 127.0.0.1 only. Every request must carry the per-launch session token (the page URL's
 `t` parameter; API calls send it as X-Session-Token), so other web pages in the browser cannot
@@ -21,12 +21,16 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import pathlib
+import re
 import secrets
+import stat
 import threading
 import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import TYPE_CHECKING
 from urllib.parse import parse_qs, urlparse
 
 import modelspell
@@ -35,6 +39,9 @@ from modelspell import CancelHandle, Cancelled, Endpoint, ModelSpellError
 from modelspell._json import thaw
 
 from . import owner_checks
+
+if TYPE_CHECKING:
+    from modelspell.chatgpt import SignInAttempt
 
 INDEX = pathlib.Path(__file__).with_name("index.html")
 DEFAULT_SETTINGS = {"kind": "lmstudio", "base_url": "", "model": "", "provider": "",
@@ -52,19 +59,334 @@ MOVED = ("reasoning", "max_tokens")  # accepted by /api/config before 0.2.0; now
 LEVELS = ("", "off", "low", "medium", "high")  # "" stands for None (backend default)
 
 
+CHATGPT = "chatgpt_plan"
+AUTH_ORIGIN = ("https", "auth.openai.com")
+CHATGPT_ERRORS = {
+    "secure_storage_unavailable": (
+        "Secure storage is unavailable. Install modelSpell[chatgpt], start and unlock Linux Secret Service, "
+        "or restart with --chatgpt-storage session to keep credentials only in memory."
+    ),
+    "dependencies_missing": "Install modelSpell[chatgpt] to enable ChatGPT sign-in.",
+    "configuration": "Check the private ChatGPT state directory and the local platform setup.",
+    "unknown_profile": "Choose a listed ChatGPT account.",
+    "plan_permission_missing": "Grant ChatGPT plan access to this account.",
+    "signed_out": "Sign in to this ChatGPT account.",
+    "reauthorization_required": "Sign in again to this ChatGPT account.",
+    "renewal_uncertain": "The last renewal had an uncertain result. Sign in again.",
+    "renewal_persist_failed": "The renewed session could not be saved. Check storage and sign in again.",
+    "renewal_temporarily_unavailable": "ChatGPT session renewal is temporarily unavailable.",
+    "session_busy": "This ChatGPT account is busy. Wait for the current action to finish.",
+    "identity_mismatch": "The signed-in account differs from the selected account.",
+    "identity_invalid": "ChatGPT sign-in identity could not be verified.",
+    "incomplete_sign_out": "Retry sign-out to finish local cleanup.",
+    "consent_denied": "ChatGPT sign-in was declined or refused.",
+    "sign_in_expired": "ChatGPT sign-in expired. Start again.",
+    "sign_in_cancelled": "ChatGPT sign-in was cancelled.",
+    "sign_in_finished": "This ChatGPT sign-in is no longer active.",
+    "unusable_record": "This registration cannot be reused. Check the app's ChatGPT state.",
+    "not_eligible": "This account or workspace is ineligible for ChatGPT plan usage.",
+    "unsupported_capability": "ChatGPT refused this model or request capability.",
+    "route_not_supported": "ChatGPT refused this request on the plan route.",
+    "invalid_user": "ChatGPT refused this account. Check the selected account and sign-in status.",
+    "authorization_context": "ChatGPT refused the authorization context. Check the plan grant.",
+    "unauthorized": "The ChatGPT authorization was refused. Check the account and sign-in status.",
+    "auth_http_error": "The ChatGPT authorization service refused the request.",
+    "policy_restricted": "ChatGPT refused this request under its usage policy.",
+    "rate_limited": "ChatGPT is rate limiting requests. Try again later.",
+    "model_unavailable": "This ChatGPT model is unavailable. Choose a listed model.",
+    "temporarily_unavailable": "ChatGPT is temporarily unavailable. Try again later.",
+    "usage_limit": "The ChatGPT subscription usage limit was reached.",
+    "incomplete": "ChatGPT did not finish the response.",
+    "interrupted": "The ChatGPT response was interrupted.",
+    "unsupported_setting": "Remove the unsupported ChatGPT generation setting.",
+    "chatgpt_error": "The ChatGPT operation failed. Check the account or try again.",
+}
+
+
+class ChatGPTUIError(ModelSpellError):
+    """An error whose message is safe to return to the local page."""
+
+    def __init__(self, reason, message=None, status=400):
+        super().__init__(message or CHATGPT_ERRORS[reason])
+        self.reason = reason
+        self.status = status
+
+
+def chatgpt_error(exc):
+    if isinstance(exc, ChatGPTUIError):
+        return exc
+    reason = getattr(exc, "reason", None)
+    if reason in CHATGPT_ERRORS:
+        return ChatGPTUIError(reason)
+    if isinstance(exc, modelspell.UnsupportedSetting):
+        return ChatGPTUIError("unsupported_setting")
+    if isinstance(exc, modelspell.ConfigError):
+        if str(exc).startswith("ChatGPT sign-in needs the optional dependencies:"):
+            return ChatGPTUIError("dependencies_missing")
+        return ChatGPTUIError("configuration")
+    return ChatGPTUIError("chatgpt_error")
+
+
+def chatgpt_state_dir(path=None):
+    if path is not None:
+        path = pathlib.Path(path).expanduser()
+        if not path.is_absolute():
+            raise ValueError("--chatgpt-state-dir must be an absolute path")
+        return path
+    config = pathlib.Path(os.getenv("XDG_CONFIG_HOME", ""))
+    return (config if config.is_absolute() else pathlib.Path.home() / ".config") / "modelspell-ui"
+
+
+@dataclasses.dataclass
+class BrowserSignIn:
+    id: str
+    profile_id: str | None
+    attempt: SignInAttempt | None = dataclasses.field(default=None, repr=False)
+    worker: threading.Thread | None = dataclasses.field(default=None, repr=False)
+    cancel_requested: bool = False
+    outcome: str | None = None
+    error: ChatGPTUIError | None = None
+
+    @property
+    def active(self):
+        return self.outcome is None or (self.worker is not None and self.worker.is_alive())
+
+    def snapshot(self):
+        state = self.outcome
+        if state is None:
+            if self.cancel_requested:
+                state = "cancelling"
+            elif not self.attempt:
+                state = "starting"
+            else:
+                state = "pending" if self.attempt.state == "pending" else "finishing"
+        result = {"id": self.id, "profile_id": self.profile_id, "state": state}
+        if self.error:
+            result.update(error=str(self.error), reason=self.error.reason)
+        return result
+
+
+class ChatGPTUI:
+    """Account and sign-in state owned by one loopback UI server."""
+
+    def __init__(self, lock, state_dir, storage):
+        self.lock = lock
+        self.state_dir = state_dir
+        self.storage = storage
+        self.accounts = None
+        self.initializing = threading.Lock()
+        self.closed = False
+        self.sign_in: BrowserSignIn | None = None
+        self.used_attempt_ids: set[str] = set()
+        self.signing_out: set[str] = set()
+        self.revisions: dict[str, int] = {}
+
+    def account_manager(self):
+        from modelspell.chatgpt import ChatGPTAccounts
+
+        with self.initializing:
+            with self.lock:
+                if self.closed:
+                    raise ChatGPTUIError("closed", "The developer UI is shutting down.", 409)
+                if self.accounts is not None:
+                    return self.accounts
+            try:
+                self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+                info = self.state_dir.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o077
+                        or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
+                    raise ChatGPTUIError("state_directory", "The ChatGPT state directory must be private, "
+                                         "owned by you and not a symbolic link.")
+                accounts = ChatGPTAccounts("modelSpell developer UI", state_dir=self.state_dir, storage=self.storage)
+            except OSError:
+                raise ChatGPTUIError("state_directory", "Cannot use the private ChatGPT state directory.") from None
+            with self.lock:
+                if not self.closed:
+                    self.accounts = accounts
+                    return accounts
+            accounts.close()
+            raise ChatGPTUIError("closed", "The developer UI is shutting down.", 409)
+
+    def check_revision(self, profile_id, revision=None):
+        """Caller holds the UI lock."""
+        current = self.revisions.get(profile_id, 0)
+        if self.closed or profile_id in self.signing_out or (revision is not None and revision != current):
+            raise ChatGPTUIError("account_changed", "The ChatGPT connection changed. Reload the account.", 409)
+        return current
+
+    def selected_profile(self, profile_id, *, require_plan=False):
+        """Resolve a draft against the manager, then check the local grant if needed."""
+        if not isinstance(profile_id, str) or not profile_id:
+            raise ChatGPTUIError("unknown_profile")
+        with self.lock:
+            revision = self.check_revision(profile_id)
+        accounts = self.account_manager()
+        profile = next((profile for profile in accounts.list_profiles() if profile.id == profile_id), None)
+        if profile is None:
+            raise ChatGPTUIError("unknown_profile")
+        if require_plan:
+            status = accounts.status(profile)
+            if not status.plan_access_granted:
+                reason = status.credential_state if not status.signed_in else "plan_permission_missing"
+                raise ChatGPTUIError(reason if reason in CHATGPT_ERRORS else "chatgpt_error")
+        return profile, revision
+
+    def status(self, profile_id):
+        accounts = self.account_manager()
+        profiles = accounts.list_profiles()
+        selected = next((p for p in profiles if p.id == profile_id), None) if profile_id else None
+        if profile_id and selected is None:
+            raise ChatGPTUIError("unknown_profile")
+        if len(profiles) == 1 and not profile_id:
+            selected = profiles[0]
+        status = accounts.status(selected) if selected else None
+        with self.lock:
+            attempt = self.sign_in.snapshot() if self.sign_in else None
+            busy = bool(selected and selected.id in self.signing_out)
+        return {
+            "profiles": [{"id": profile.id, "label": profile.label} for profile in profiles],
+            "selected": None if not status else {
+                "id": status.profile_id, "label": status.label, "signed_in": status.signed_in,
+                "plan_access_granted": status.plan_access_granted,
+                "credential_state": status.credential_state, "restart_safe": status.sign_out_restart_safe,
+                "signing_out": busy,
+            },
+            "storage": self.storage, "attempt": attempt,
+        }
+
+    def attempt_status(self, attempt_id):
+        with self.lock:
+            if self.sign_in and self.sign_in.id == attempt_id:
+                return self.sign_in.snapshot()
+            return {"id": attempt_id, "state": "busy" if self.sign_in and self.sign_in.active else "missing"}
+
+    def authorization(self, attempt_id, intent, profile_id):
+        """Claim the attempt before touching storage, or reopen a matching pending one."""
+        with self.lock:
+            if self.closed:
+                raise ChatGPTUIError("closed", "The developer UI is shutting down.", 409)
+            current = self.sign_in
+            if intent == "open":
+                if (not current or current.id != attempt_id or current.outcome or current.cancel_requested
+                        or not current.attempt or current.attempt.state != "pending"):
+                    raise ChatGPTUIError("sign_in_finished", status=409)
+                return current.attempt.authorization_url
+            if attempt_id in self.used_attempt_ids:
+                raise ChatGPTUIError("sign_in_finished", status=409)
+            if current and current.active:
+                raise ChatGPTUIError("sign_in_busy", "A sign-in is already active.", 409)
+            if profile_id:
+                self.check_revision(profile_id)
+            operation = BrowserSignIn(attempt_id, profile_id)
+            self.sign_in = operation
+            self.used_attempt_ids.add(attempt_id)
+
+        try:
+            accounts = self.account_manager()
+            if profile_id:
+                profile, _ = self.selected_profile(profile_id)
+            else:
+                profile = None
+                if accounts.list_profiles():
+                    raise ChatGPTUIError("unknown_profile")
+            if intent == "consent" and not profile:
+                raise ChatGPTUIError("unknown_profile")
+            attempt = accounts.start_sign_in(profile=profile, reconsent=intent == "consent")
+            with self.lock:
+                operation.attempt = attempt
+                if not self.closed and not operation.cancel_requested:
+                    worker = threading.Thread(target=self.finish_sign_in, args=(operation,), daemon=True)
+                    worker.start()
+                    operation.worker = worker
+                    return attempt.authorization_url
+            attempt.cancel()
+            raise ChatGPTUIError("sign_in_cancelled")
+        except Exception as exc:
+            error = chatgpt_error(exc)
+            with self.lock:
+                if operation.attempt:
+                    attempt = operation.attempt
+                    operation.attempt = None
+                else:
+                    attempt = None
+                if operation.cancel_requested:
+                    error = ChatGPTUIError("sign_in_cancelled")
+                operation.error = error
+                operation.outcome = "cancelled" if operation.cancel_requested else "failed"
+            if attempt:
+                attempt.cancel()
+            raise error from None
+
+    def finish_sign_in(self, operation):
+        attempt = operation.attempt
+        profile, error = None, None
+        try:
+            profile = attempt.wait()
+        except Exception as exc:
+            error = chatgpt_error(exc)
+        with self.lock:
+            if profile:
+                operation.profile_id = profile.id
+                self.revisions[profile.id] = self.revisions.get(profile.id, 0) + 1
+                operation.outcome = "completed"
+            elif attempt.state in ("expired", "cancelled"):
+                operation.outcome = attempt.state
+                operation.error = ChatGPTUIError("sign_in_expired" if attempt.state == "expired" else "sign_in_cancelled")
+            else:
+                operation.outcome = "failed"
+                operation.error = error
+            operation.attempt = None
+
+    def cancel(self, attempt_id):
+        with self.lock:
+            operation = self.sign_in
+            if not operation or operation.id != attempt_id:
+                return {"id": attempt_id, "state": "missing"}
+            attempt = None
+            if operation.outcome is None:
+                operation.cancel_requested = True
+                attempt = operation.attempt
+        if attempt:
+            attempt.cancel()
+        return self.attempt_status(attempt_id)
+
+    def close(self):
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            operation, accounts = self.sign_in, self.accounts
+        if operation:
+            self.cancel(operation.id)
+        if accounts:
+            accounts.close()
+        if operation and operation.worker:
+            operation.worker.join(timeout=1)
+
+
 class UIServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, port: int = 0, battery_options: dict | None = None):
+    def __init__(self, port: int = 0, battery_options: dict | None = None, *,
+                 chatgpt_dir=None, chatgpt_storage="secure"):
+        directory = chatgpt_state_dir(chatgpt_dir)
         super().__init__(("127.0.0.1", port), Handler)
         self.token = secrets.token_urlsafe(24)
         self.settings = dict(DEFAULT_SETTINGS)
         self.keys: dict[tuple[str, str], str] = {}
         self.index = INDEX.read_bytes()
         self.lock = threading.Lock()
+        self.chatgpt = ChatGPTUI(self.lock, directory, chatgpt_storage)
+        self.saved_chatgpt = None
+        self.chatgpt_connection_id = None
+        self.chatgpt_calls: dict[str, str] = {}
         self.handles: dict[str, CancelHandle] = {}   # running /api/complete requests, by request ID
         self.battery: owner_checks.Battery | None = None
         self.battery_options = dict(battery_options or {})  # test-only: timing, triggers, complete stand-ins
+
+    def server_close(self):
+        self.chatgpt.close()
+        super().server_close()
 
     def checks_running(self) -> bool:
         """The owner-check slot is occupied until the battery has finished (every worker exited)."""
@@ -75,10 +397,18 @@ class UIServer(ThreadingHTTPServer):
     def url(self) -> str:
         return f"http://127.0.0.1:{self.server_address[1]}/?t={self.token}"
 
-    def endpoint(self, body: dict) -> Endpoint:
+    @staticmethod
+    def reject_chatgpt_overrides(body):
+        if {"base_url", "api_key", "api_key_env", "headers", "profile"} & body.keys():
+            raise ChatGPTUIError("endpoint_override", "ChatGPT uses the selected account and fixed endpoint.")
+
+    def endpoint(self, body: dict, settings=None) -> Endpoint:
         """Endpoint from request overrides (kind/base_url/api_key) falling back to saved settings."""
-        kind = body.get("kind") or self.settings["kind"]
-        base_url = body.get("base_url") if "base_url" in body else self.settings["base_url"]
+        settings = self.settings if settings is None else settings
+        kind = body.get("kind") or settings["kind"]
+        if kind == CHATGPT:
+            raise ChatGPTUIError("unknown_profile")
+        base_url = body.get("base_url") if "base_url" in body else settings["base_url"]
         probe = Endpoint(kind=kind, base_url=base_url or None)
         key = body.get("api_key") or self.keys.get((probe.kind, probe.base_url))
         return Endpoint(kind=kind, base_url=probe.base_url, api_key=key)
@@ -100,6 +430,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
         self.end_headers()
         self.wfile.write(data)
 
@@ -122,36 +453,142 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, self.server.index, "text/html; charset=utf-8")
         if path == "/api/state":
             return self._send(200, self._state())
+        if path == "/api/chatgpt/status":
+            query = parse_qs(urlparse(self.path).query)
+            try:
+                if "attempt_id" in query:
+                    data = self.server.chatgpt.attempt_status(query["attempt_id"][0])
+                else:
+                    data = self.server.chatgpt.status(query.get("profile_id", [None])[0])
+                return self._send(200, data)
+            except (ModelSpellError, OSError) as exc:
+                return self._chatgpt_error(exc)
         self._send(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
         if not self._authorised():
             return self._send(403, {"error": "missing or invalid session token"})
+        path = urlparse(self.path).path
+        if path == "/api/chatgpt/login":
+            return self._chatgpt_login()
         routes = {"/api/config": self._config, "/api/models": self._models,
+                  "/api/chatgpt/cancel": self._chatgpt_cancel, "/api/chatgpt/sign-out": self._chatgpt_sign_out,
                   "/api/providers": self._providers, "/api/complete": self._complete,
                   "/api/complete/stop": self._complete_stop, "/api/checks": self._checks,
                   "/api/checks/stop": self._checks_stop}
-        handler = routes.get(urlparse(self.path).path)
+        handler = routes.get(path)
         if handler is None:
             return self._send(404, {"error": "not found"})
         try:
             handler(self._body())
+        except ChatGPTUIError as exc:
+            self._chatgpt_error(exc)
         except (ModelSpellError, ValueError, TypeError) as exc:
             self._send(400, {"error": f"{type(exc).__name__}: {exc}"})
 
+    def _chatgpt_error(self, exc):
+        error = chatgpt_error(exc)
+        return self._send(error.status, {"error": str(error), "reason": error.reason})
+
+    def _chatgpt_login(self):
+        if self.headers.get("Sec-Fetch-Mode") != "navigate":
+            return self._send(400, b"Open authorization with the sign-in button in the developer UI.", "text/plain")
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/x-www-form-urlencoded" or not 0 < size <= 2048:
+                raise ValueError()
+            form = parse_qs(self.rfile.read(size).decode(), strict_parsing=True, keep_blank_values=True)
+            if set(form) != {"attempt_id", "intent", "profile_id"} or any(len(v) != 1 for v in form.values()):
+                raise ValueError()
+            attempt_id, intent, profile_id = (form[k][0] for k in ("attempt_id", "intent", "profile_id"))
+            if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", attempt_id) or intent not in ("sign_in", "consent", "open"):
+                raise ValueError()
+        except (ValueError, UnicodeError):
+            return self._send(400, b"Invalid sign-in request. Return to the developer UI.", "text/plain")
+        try:
+            location = self.server.chatgpt.authorization(attempt_id, intent, profile_id or None)
+            destination = urlparse(location)
+            if (destination.scheme, destination.netloc) != AUTH_ORIGIN or "\r" in location or "\n" in location:
+                self.server.chatgpt.cancel(attempt_id)
+                raise ChatGPTUIError("chatgpt_error")
+        except ChatGPTUIError as exc:
+            return self._send(exc.status, (str(exc) + " Return to the developer UI.").encode(), "text/plain")
+        self.send_response(303)
+        self.send_header("Location", location)
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def _chatgpt_cancel(self, body):
+        attempt_id = body.get("attempt_id")
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ChatGPTUIError("attempt_id", "A sign-in attempt is required.")
+        self._send(200, self.server.chatgpt.cancel(attempt_id))
+
+    def _chatgpt_sign_out(self, body):
+        s = self.server
+        auth = s.chatgpt
+        try:
+            profile, revision = auth.selected_profile(body.get("profile_id"))
+            with s.lock:
+                auth.check_revision(profile.id, revision)
+                attempt = auth.sign_in
+                if attempt and attempt.active and attempt.profile_id == profile.id:
+                    raise ChatGPTUIError("session_busy", "Cancel the pending sign-in before signing out.", 409)
+                auth.signing_out.add(profile.id)
+                auth.revisions[profile.id] = revision + 1
+                if s.saved_chatgpt and s.saved_chatgpt.id == profile.id:
+                    s.saved_chatgpt = None
+                    s.chatgpt_connection_id = None
+                    s.settings = {**s.settings, "model": ""}
+                handles = [s.handles[request_id] for request_id, profile_id in s.chatgpt_calls.items()
+                           if profile_id == profile.id]
+            try:
+                for handle in handles:
+                    handle.cancel()
+                result = auth.account_manager().sign_out(profile)
+            finally:
+                with s.lock:
+                    auth.signing_out.discard(profile.id)
+            return self._send(200, {"local_cleared": result.local_cleared, "restart_safe": result.restart_safe,
+                                    "remote_confirmed": result.remote_confirmed})
+        except (ModelSpellError, OSError) as exc:
+            return self._chatgpt_error(exc)
+
     def _state(self) -> dict:
         s = self.server
-        try:
-            e = s.endpoint({})
-            key_set = bool(e._resolve_key())
-        except ModelSpellError:
+        with s.lock:
+            settings, profile = s.settings, s.saved_chatgpt
+            connection_id = s.chatgpt_connection_id
+            kind = settings["kind"]
             key_set = False
-        kind = s.settings["kind"]
+            if kind != CHATGPT:
+                try:
+                    key_set = bool(s.endpoint({}, settings)._resolve_key())
+                except ModelSpellError:
+                    pass
+            b = s.battery
+            running = s.checks_running()
+        chatgpt_ready = False
+        if profile and kind == CHATGPT:
+            try:
+                chatgpt_ready = s.chatgpt.account_manager().status(profile).plan_access_granted
+            except (ModelSpellError, OSError):
+                pass
+            with s.lock:
+                if connection_id != s.chatgpt_connection_id or profile.id in s.chatgpt.signing_out:
+                    chatgpt_ready = False
         levels = ("",) if kind == "openai_compat" else LEVELS
-        supported = {lv: sorted(modelspell.supported_settings(kind, lv or None)) for lv in levels}
-        b = s.battery
-        running = s.checks_running()
-        return {**s.settings, "key_set": key_set, "supported": supported, "version": modelspell.__version__,
+        supported = {}
+        for level in levels:
+            try:
+                supported[level] = sorted(modelspell.supported_settings(kind, level or None))
+            except modelspell.UnsupportedSetting:
+                continue
+        return {**settings, "key_set": key_set, "supported": supported, "version": modelspell.__version__,
+                "profile_id": profile.id if profile and kind == CHATGPT else None,
+                "chatgpt_ready": chatgpt_ready, "chatgpt_connection_id": connection_id,
                 "presets": {name: owner_checks.preset_info(name) for name in owner_checks.PRESETS},
                 "default_preset": owner_checks.DEFAULT_PRESET, "checks_running": running,
                 "checks_stuck": bool(running and b is not None and b.ended)}
@@ -162,22 +599,63 @@ class Handler(BaseHTTPRequestHandler):
         if moved:
             return self._send(400, {"error": f"{', '.join(moved)}: moved to the request panel; "
                                              "send it with /api/complete"})
-        new = {k: body.get(k, s.settings[k]) for k in DEFAULT_SETTINGS}
-        if "provider" in body and "provider_mode" not in body:
-            new["provider_mode"] = "manual" if new["provider"] else "managed"
-        if new["provider_mode"] not in ("managed", "manual", "automatic"):
-            return self._send(400, {"error": "invalid OpenRouter provider mode"})
-        e = Endpoint(kind=new["kind"], base_url=new["base_url"] or None)  # validates kind/base_url
-        if "api_key" in body and body["api_key"] is not None:
-            if body["api_key"]:
-                s.keys[(e.kind, e.base_url)] = str(body["api_key"])
-            else:
-                s.keys.pop((e.kind, e.base_url), None)
-        s.settings = new
+        with s.lock:
+            kind = body.get("kind", s.settings["kind"])
+        if kind == CHATGPT:
+            return self._chatgpt_config(body)
+        with s.lock:
+            new = {k: body.get(k, s.settings[k]) for k in DEFAULT_SETTINGS}
+            new["kind"] = kind
+            if "provider" in body and "provider_mode" not in body:
+                new["provider_mode"] = "manual" if new["provider"] else "managed"
+            if new["provider_mode"] not in ("managed", "manual", "automatic"):
+                raise ValueError("invalid OpenRouter provider mode")
+            e = Endpoint(kind=kind, base_url=new["base_url"] or None)
+            if "api_key" in body and body["api_key"] is not None:
+                if body["api_key"]:
+                    s.keys[(e.kind, e.base_url)] = str(body["api_key"])
+                else:
+                    s.keys.pop((e.kind, e.base_url), None)
+            s.settings = new
+            s.saved_chatgpt = None
+            s.chatgpt_connection_id = None
+        self._send(200, self._state())
+
+    def _chatgpt_config(self, body):
+        s = self.server
+        try:
+            s.reject_chatgpt_overrides(body)
+            model = body.get("model")
+            if not isinstance(model, str) or not model.strip():
+                raise ChatGPTUIError("model_required", "Choose a ChatGPT model before saving.")
+            profile, revision = s.chatgpt.selected_profile(body.get("profile_id"), require_plan=True)
+            with s.lock:
+                s.chatgpt.check_revision(profile.id, revision)
+                s.saved_chatgpt = profile
+                s.chatgpt_connection_id = secrets.token_urlsafe(18)
+                s.settings = {**DEFAULT_SETTINGS, "kind": CHATGPT, "model": model.strip()}
+        except (ModelSpellError, OSError) as exc:
+            return self._chatgpt_error(exc)
         self._send(200, self._state())
 
     def _models(self, body: dict):
-        models = modelspell.list_models(self.server.endpoint(body))
+        s = self.server
+        with s.lock:
+            settings = s.settings
+            kind = body.get("kind") or settings["kind"]
+        if kind == CHATGPT:
+            try:
+                s.reject_chatgpt_overrides(body)
+                profile, revision = s.chatgpt.selected_profile(body.get("profile_id"), require_plan=True)
+                with s.lock:
+                    s.chatgpt.check_revision(profile.id, revision)
+                models = modelspell.list_models(Endpoint(kind=CHATGPT, profile=profile))
+                with s.lock:
+                    s.chatgpt.check_revision(profile.id, revision)
+            except (ModelSpellError, OSError) as exc:
+                return self._chatgpt_error(exc)
+        else:
+            models = modelspell.list_models(s.endpoint(body, settings))
         self._send(200, {"models": [{k: v for k, v in _jsonable(m).items() if k != "raw"} for m in models]})
 
     def _providers(self, body: dict):
@@ -186,28 +664,51 @@ class Handler(BaseHTTPRequestHandler):
         self._send(200, {"providers": [{k: v for k, v in _jsonable(p).items() if k != "raw"} for p in providers]})
 
     def _complete(self, body: dict):
-        s = self.server.settings
+        srv = self.server
         settings = body.get("settings", {})
         if not isinstance(settings, dict):
             return self._send(400, {"error": "settings must be a JSON object"})
         unknown = sorted(set(settings) - set(PAGE_SETTINGS))
         if unknown:
             return self._send(400, {"error": f"unknown settings: {', '.join(unknown)}"})
-        endpoint = self.server.endpoint({})
         messages = ([{"role": "system", "content": body["system"]}] if body.get("system") else []) + \
             [{"role": "user", "content": str(body.get("prompt") or "")}]
         # Values pass to complete() unchanged; only null/absent are dropped and reasoning "" means None.
         # Never `value or None`: that would drop explicit zeros (U10). modelSpell does all value checks.
         kwargs = {k: v for k, v in settings.items() if v is not None and not (k == "reasoning" and v == "")}
         handle, request_id = CancelHandle(), secrets.token_urlsafe(9)
-        with self.server.lock:
-            self.server.handles[request_id] = handle
+        with srv.lock:
+            saved = srv.settings
+            profile = srv.saved_chatgpt
+            if body.get("chatgpt_connection_id") != srv.chatgpt_connection_id:
+                raise ChatGPTUIError("account_changed", "The ChatGPT connection changed. Reload the account.", 409)
+            if saved["kind"] == CHATGPT:
+                srv.reject_chatgpt_overrides(body)
+                if not profile or not saved["model"]:
+                    raise ChatGPTUIError("model_required", "Choose and save a ChatGPT account and model first.")
+                srv.chatgpt.check_revision(profile.id)
+                endpoint = Endpoint(kind=CHATGPT, profile=profile)
+                srv.chatgpt_calls[request_id] = profile.id
+            else:
+                endpoint = srv.endpoint({}, saved)
+            srv.handles[request_id] = handle
         try:
-            self._stream_complete(endpoint, s["model"], messages, kwargs, handle, request_id,
-                                  _selection_options(s) if endpoint.kind == "openrouter" else None)
+            if endpoint.kind == CHATGPT:
+                try:
+                    status = srv.chatgpt.account_manager().status(profile)
+                    if not status.plan_access_granted:
+                        reason = status.credential_state if not status.signed_in else "plan_permission_missing"
+                        raise ChatGPTUIError(reason if reason in CHATGPT_ERRORS else "chatgpt_error")
+                    if handle.cancelled:
+                        raise ChatGPTUIError("account_changed", "The ChatGPT connection changed. Reload the account.", 409)
+                except (ModelSpellError, OSError) as exc:
+                    return self._chatgpt_error(exc)
+            self._stream_complete(endpoint, saved["model"], messages, kwargs, handle, request_id,
+                                  _selection_options(saved) if endpoint.kind == "openrouter" else None)
         finally:
-            with self.server.lock:
-                self.server.handles.pop(request_id, None)
+            with srv.lock:
+                srv.handles.pop(request_id, None)
+                srv.chatgpt_calls.pop(request_id, None)
 
     def _ndjson_start(self):
         self.send_response(200)
@@ -250,7 +751,11 @@ class Handler(BaseHTTPRequestHandler):
                 pass
         except ModelSpellError as exc:
             try:
-                emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
+                if endpoint.kind == CHATGPT:
+                    error = chatgpt_error(exc)
+                    emit({"type": "error", "error": str(error), "reason": error.reason})
+                else:
+                    emit({"type": "error", "error": f"{type(exc).__name__}: {exc}"})
             except Cancelled:
                 pass
 
@@ -275,12 +780,14 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(400, {"error": f"unknown preset {preset!r}"})
         if route not in owner_checks.ROUTES:
             return self._send(400, {"error": f"unknown route {route!r}"})
-        endpoint = srv.endpoint({})
-        if route == "native" and endpoint.kind != "lmstudio":
-            return self._send(400, {"error": "the native route exists only for LM Studio"})
-        if not srv.settings["model"]:
-            return self._send(400, {"error": "choose a model in Model settings first"})
         with srv.lock:
+            if srv.settings["kind"] == CHATGPT:
+                raise ChatGPTUIError("owner_checks", "Generic owner checks are unavailable for ChatGPT.")
+            endpoint = srv.endpoint({})
+            if route == "native" and endpoint.kind != "lmstudio":
+                return self._send(400, {"error": "the native route exists only for LM Studio"})
+            if not srv.settings["model"]:
+                return self._send(400, {"error": "choose a model in Model settings first"})
             if srv.checks_running():
                 b = srv.battery
                 msg = ("a request from an earlier run is still shutting down; a new run can start once it has"
@@ -319,8 +826,15 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description="modelSpell developer test UI (127.0.0.1 only)")
     parser.add_argument("--port", type=int, default=0, help="port to bind (default: any free port)")
     parser.add_argument("--no-browser", action="store_true", help="do not open a browser")
+    parser.add_argument("--chatgpt-state-dir", metavar="PATH", help="absolute path to private ChatGPT state")
+    parser.add_argument("--chatgpt-storage", choices=("secure", "session"), default="secure",
+                        help="ChatGPT credential storage (default: secure)")
     args = parser.parse_args(argv)
-    server = UIServer(args.port)
+    try:
+        directory = chatgpt_state_dir(args.chatgpt_state_dir)
+    except ValueError as exc:
+        parser.error(str(exc))
+    server = UIServer(args.port, chatgpt_dir=directory, chatgpt_storage=args.chatgpt_storage)
     print(f"[modelSpell ui] {server.url}")
     print("[modelSpell ui] this machine only; the address carries a one-time session token. Ctrl-C to stop.")
     if not args.no_browser:

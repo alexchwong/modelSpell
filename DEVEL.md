@@ -259,7 +259,7 @@ current fixtures are synthetic. When you capture a real response, check it for y
 ### ChatGPT plan live acceptance (0.4.2 L01–L06)
 
 This is the owner walkthrough for **ChatGPT subscription** sign-in and model selection. It is
-separate from the developer UI's [Owner checks](#owner-checks), which cannot sign in to ChatGPT.
+separate from the developer UI's [generic Owner checks](#owner-checks), which cover the other sources.
 Run only with the account owner's authorization and non-sensitive synthetic inputs.
 
 **Choose the install for the test.** For a checkout smoke test, install `-e '.[chatgpt]'` with
@@ -360,7 +360,7 @@ caps and timings are constants, so records compare across runs.
 ## Developer test UI
 
 ```bash
-python -m ui [--port N] [--no-browser]
+python -m ui [--port N] [--no-browser] [--chatgpt-state-dir PATH] [--chatgpt-storage secure|session]
 ```
 
 It prints a `http://127.0.0.1:<port>/?t=<token>` address and opens it. The server:
@@ -372,8 +372,10 @@ It prints a `http://127.0.0.1:<port>/?t=<token>` address and opens it. The serve
   applies, e.g. `OPENROUTER_API_KEY`);
 - always streams, and shows the full `Result` as JSON under the output.
 
+**ChatGPT subscription.** Install `.[dev,chatgpt]`, launch the UI, then choose **ChatGPT subscription** under **Model source**. Its private state defaults to `modelspell-ui` under an absolute `XDG_CONFIG_HOME` or `~/.config`. Pass an absolute `--chatgpt-state-dir` to use a separate directory. The default `secure` storage uses unlocked Linux Secret Service. Use `--chatgpt-storage session` explicitly for credentials held in memory. On a secure restart, reopen ChatGPT settings to reuse a valid registration and select a model again. The account label, plan grant, and catalog are separate from the connection activated by **Save**. Use **Send** for inference and **Stop** for cancellation. ChatGPT uses its plan profile and the fixed service endpoint. See the [dependency integration guide](docs/dependency_integration.md) for the public API and links to this implementation.
+
 **Model settings vs generation settings.** The *Model settings* dialog holds what identifies the
-model and how to reach it: model source, base URL, key, model ID and OpenRouter provider. These are
+model and how to reach it: model source, model ID, and the source's account or endpoint settings. These are
 held once per process and shared by every tab. Every generation setting lives in the **request
 panel** under the input and is sent with each request: reasoning, temperature and max tokens
 always visible; top-p, top-k, min-p, repetition/presence/frequency penalty, seed and stop sequences
@@ -394,7 +396,7 @@ under *Advanced* (collapsed, with a count such as "Advanced (3 set, 1 not sent)"
 - **Stop sequences** are one per line; a stop sequence containing a newline cannot be entered.
 - **Cross-tab limits.** If another tab changes the model source, a page's `supported` lists are
   stale until it reloads; its next request may carry a setting the new route refuses, which
-  arrives as an `error` event (nothing is dropped). No revision checks are made.
+  arrives as an `error` event (nothing is dropped). ChatGPT checks the saved connection ID at dispatch and asks a stale tab to reload its connection.
 - `/api/config` refuses `reasoning` and `max_tokens` with HTTP 400 (they moved to the request
   panel). `/api/complete` refuses a `settings` value that is not an object, or has an unknown key,
   with HTTP 400 before streaming.
@@ -416,12 +418,12 @@ runs, the handler writes a `progress` event about once a second, and a failed wr
 stops the battery, so a closed browser is noticed within about a second. `POST /api/checks/stop`
 stops the run. The server holds one battery; its slot stays occupied (409 for a new run) until every
 worker thread has exited, which can be later than `done` when a call is stuck. `/api/state`
-reports `presets`, `default_preset`, `checks_running` and `checks_stuck`.
+reports `presets`, `default_preset`, `checks_running` and `checks_stuck`. Starting generic owner checks for a saved ChatGPT connection returns HTTP 400. Stop remains available for an earlier run.
 
 `tests/test_ui.py` covers the HTTP contract (U1–U16: token, key handling, event stream, discovery,
 disconnect → cancel, per-request settings, `supported`, refusals, zero values, Stop through the
 handle, the owner-check routes, Stop, presets and the stuck slot). The HTML/JS is not tested
-automatically. After changing the page, run this manual check list once, against a real backend
+automatically in pytest. After changing the page, run this manual check list once, against a real backend
 or a fake one:
 
 1. On LM Studio, switch reasoning between off and low, and watch the advanced fields enable and
@@ -440,6 +442,18 @@ or a fake one:
    "usage not reported".
 10. Close the tab during a run; reopen the page: `checks_running` is false within a few seconds,
     and a new run starts.
+
+### ChatGPT UI acceptance
+
+Run `python -m pytest tests/test_ui.py tests/test_ui_chatgpt.py` with `.[dev,chatgpt]`. The ChatGPT tests use the synthetic OpenAI and Secret Service fixtures, verify local authorization and cancellation, and cover registration reuse, storage, discovery, streamed dispatch, and the sign-out/Save race.
+
+For a browser check, start the real `UIServer` and the `FakeOpenAI` and `FakeKeyring` from `tests/chatgpt_fake.py` in the same scratch Python process. Install the fakes before opening the page. Block `auth.openai.com` in the check browser and complete authorization locally with `fake.browser(ui.chatgpt.sign_in.attempt)`. Keep the local launch URL private.
+
+1. Select ChatGPT and verify its controls, a separate browser tab with no opener or outbound UI-token referrer, and **Open authorization** on the same pending attempt. Complete the synthetic callback and confirm the original page updates without reload. Verify Cancel and expiry return the controls to a usable state.
+2. Change source or account and reopen the dialog while sign-in or a catalog request is pending. Confirm late results leave the current draft and saved connection alone. Exercise an empty catalog and a previously chosen model that disappears.
+3. Save a model, send against the fake, and use Stop. Verify reasoning **off** and generic owner checks are unavailable. Sign out and check all three outcomes. Restart with the same fake secure store and verify authorization is available when reopening ChatGPT settings, with a fresh model selection required.
+
+With explicit account and inference authorization, repeat the real UI flow on Linux with secure storage. Choose a listed model and use non-sensitive prompts to check streaming and Stop. Restart and verify secure sign-in restoration, then sign out. Record the checkout, platform, browser, storage, model, and outcomes. Verify the loopback browser handoff on WSL2 before claiming support there. The [L01–L06 library acceptance](#chatgpt-plan-live-acceptance-042-l01l06) remains separate.
 
 ## Changing behaviour
 
