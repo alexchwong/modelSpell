@@ -10,9 +10,13 @@ modelSpell is a **controlled adaptation** of the completion client in [NEL](http
 
 Install from a [GitHub release](https://github.com/alexchwong/modelSpell/releases). Choose the version you want and copy the exact URL-and-SHA-256-pinned requirement from its **Install** notes into your downstream `pyproject.toml` or requirements file. Each release attaches one wheel.
 
-The wheel contains only the library; it has no dependencies and needs no build step. The optional [ChatGPT plan](#chatgpt-plan-optional) sign-in needs the `chatgpt` extra (`oauthlib`, `PyJWT[crypto]`, `keyring`): append `[chatgpt]` to the requirement, for example `modelSpell[chatgpt] @ <release wheel URL>`. Nothing is ever installed automatically. Releases are the supported install channel; installing from an arbitrary commit is unsupported. `modelspell.__version__` reports the installed version. Licensed under MIT (`LICENSE`).
+The wheel contains only the library. The **base install has no runtime dependencies** and needs no build step. LM Studio, OpenRouter and OpenAI-compatible API-key calls use the base install. The optional `chatgpt` extra installs the authentication and credential-storage dependencies for [ChatGPT subscription sign-in](#chatgpt-plan-optional). The extra is about **how you sign in**, not which model you select: calling GPT through an API key does not require it.
 
-Development, tests, the developer test UI and the release process are described in [`DEVEL.md`](DEVEL.md).
+**For downstream apps:** If subscription sign-in is a standard feature, change `modelSpell @ …` to `modelSpell[chatgpt] @ …` in your app's `[project].dependencies` entry, keeping the release wheel URL and SHA-256 pin unchanged. Your users then get the dependencies when they install your app normally. If the feature is optional, keep the base requirement in `[project].dependencies` and put the same pinned requirement with `[chatgpt]` in your app's `[project.optional-dependencies].chatgpt` list; users opt in by installing `your-app[chatgpt]`. Importing `modelspell.chatgpt` does not check for the extra. If the required auth libraries are missing, starting sign-in raises a `ConfigError` with install instructions; modelSpell never installs dependencies at runtime.
+
+Releases are the supported install channel; installing from an arbitrary commit is unsupported for downstream use. `modelspell.__version__` reports the installed version. Licensed under MIT (`LICENSE`).
+
+Development and release procedures are in [`DEVEL.md`](DEVEL.md). For manual testing, start with [Owner checks](DEVEL.md#owner-checks) for the developer UI or live pytest battery, or [ChatGPT plan live acceptance](DEVEL.md#chatgpt-plan-live-acceptance-042-l01l06) for subscription sign-in and Codex/GPT model selection.
 
 ## Public API
 
@@ -214,22 +218,35 @@ These are two separate model turns. Inspect `follow_up` for text, more calls or 
 
 ## ChatGPT plan (optional)
 
-Since 0.4.2 a local application can use the owner's ChatGPT subscription through OpenAI's *Sign in with ChatGPT* open-source flow, after the owner explicitly authorizes it in the browser. It needs `modelSpell[chatgpt]`. The public auth module is `modelspell.chatgpt`; importing it touches no file, keyring, browser or network.
+Since 0.4.2 a local application can use the owner's ChatGPT subscription through *Sign in with ChatGPT*, after the owner explicitly authorizes it in the browser. Install `modelSpell[chatgpt]` as described above. This route uses the signed-in profile, not an OpenAI API key. The developer UI does not offer subscription sign-in; to try it from a checkout, follow the [acceptance walkthrough](DEVEL.md#chatgpt-plan-live-acceptance-042-l01l06).
+
+**Sign in first, then select a model from that account's catalog.** Run this example in an interactive terminal with a fresh private trial directory. Approve access in the browser, then enter an exact ID from the list. To test Codex, choose a Codex ID if one is listed; to test GPT, choose a listed GPT ID. If the desired model isn't listed, don't guess a slug. Discovery alone does not verify that a turn completes.
 
 ```python
+from tempfile import mkdtemp
+
 from modelspell import Endpoint, complete, list_models
 from modelspell.chatgpt import ChatGPTAccounts
 
-with ChatGPTAccounts("agentSpell", state_dir=private_config_dir, storage="secure") as accounts:
+with ChatGPTAccounts("modelSpell example", state_dir=mkdtemp(prefix="modelspell-"), storage="secure") as accounts:
     attempt = accounts.start_sign_in()          # binds 127.0.0.1 first; the URL is sensitive
-    attempt.open_browser()                      # or show attempt.authorization_url for manual opening
+    if not attempt.open_browser():
+        print("Open on this computer (do not share):", attempt.authorization_url)
     profile = attempt.wait()                    # validates identity and grant; never switches accounts
     if not accounts.status(profile).plan_access_granted:
-        ...                                     # signed in, but plan usage not granted: stop here
+        raise SystemExit("Signed in, but plan usage was not granted.")
     endpoint = Endpoint(kind="chatgpt_plan", profile=profile)
-    models = list_models(endpoint)              # this account's catalog, in service order
-    result = complete(endpoint, models[0].id, "Reply with a short greeting.")
+    model_ids = [entry.id for entry in list_models(endpoint)]
+    if not model_ids:
+        raise SystemExit("This account returned no models.")
+    print(*model_ids, sep="\n")
+    model_id = input("Choose a listed model slug: ").strip()
+    if model_id not in model_ids:
+        raise SystemExit("Model not in this account's catalog; no prompt sent.")
+    print(complete(endpoint, model_id, "Reply with a short greeting.").text)
 ```
+
+Closing the manager is not sign-out. For an app that reuses sign-in, use a persistent private `state_dir` and save the chosen profile ID privately, as described below. For a one-off trial where you want to verify cleanup, use the checkout helper with `--sign-out` as shown in the acceptance walkthrough.
 
 - **Accounts.** `ChatGPTAccounts(app_name, *, state_dir, storage="secure")` is owned by the caller; there is no global active account. `list_profiles()`, `start_sign_in(profile=None, label=None, reconsent=False)`, `status(profile)`, `sign_out(profile, timeout=15)` and `close()`. A `ChatGPTProfile` is an opaque, unpicklable handle with no token access; keep its `id` in private settings and match it against `list_profiles()` after a restart. Two registrations sharing an email stay separate.
 - **Storage.** `secure` keeps each registration's credentials as one Linux Secret Service item (no plaintext, null or fallback keyring). If it is unavailable or locked, `ChatGPTAuthError(reason="secure_storage_unavailable")`; the caller may explicitly offer a new manager with `storage="session"`, which keeps credentials in memory only (a restart needs a new sign-in). Non-secret registration metadata lives under `state_dir/modelspell-chatgpt/` (mode 0700).

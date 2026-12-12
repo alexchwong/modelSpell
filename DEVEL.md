@@ -13,18 +13,23 @@ From the repository root:
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-python -m pip install -e '.[dev]'            # add ,chatgpt to run the ChatGPT plan tests (Linux)
+python -m pip install -e '.[dev]'           # pytest and the dependency-free base routes
 
 python -m pytest -m "not live"   # offline suite; never makes live provider calls
 python -m ui                     # developer test UI in your browser
 python scripts/build_release.py --smoke   # build, verify and smoke-test the release wheel
 ```
 
+On Linux, use `python -m pip install -e '.[dev,chatgpt]'` to include the optional
+ChatGPT plan tests. Use `python -m pip install -e '.[chatgpt]'` if you only need the
+subscription helper, not pytest. The extra installs dependencies; it does not sign you in.
+
 ## Contents
 
 - [Repository layout](#repository-layout)
 - [Library invariants](#library-invariants)
 - [Tests](#tests)
+- [ChatGPT plan live acceptance: sign in and choose a Codex or GPT model](#chatgpt-plan-live-acceptance-042-l01l06)
 - [Owner checks](#owner-checks)
 - [Developer test UI](#developer-test-ui)
 - [Changing behaviour](#changing-behaviour)
@@ -253,24 +258,68 @@ current fixtures are synthetic. When you capture a real response, check it for y
 
 ### ChatGPT plan live acceptance (0.4.2 L01–L06)
 
-Run only after the owner authorizes use of their account, with non-sensitive synthetic inputs, on
-native Linux and then Windows 11 with WSL2 (the browser returns to the WSL2 listener; opening the
-printed URL manually is an allowed fallback, binding publicly or disabling security is not). For
-each platform install the same checksummed committed wheel with its extra, record the exact
-dependency versions, keep `OPENAI_API_KEY` and `OPENROUTER_API_KEY` unset, and start from a fresh
-test `state_dir` (never delete the owner's normal credentials). Then run
-`python examples/chatgpt_plan.py --state-dir <fresh private dir> [--storage session]` and follow its
-prompts: sign-in and consent (L01), then explicitly choose a listed model (or pass its slug with
-`--model`) for a plain request without callbacks (L02), the
-read-only `read_evidence` round trip with a locally checked JSON answer (L03), callbacks and Stop
-(L04), restart reuse and sign-out (L05; renewal is recorded as not run unless its timing allowed it).
-Record per platform and storage mode: commit, wheel SHA-256, Python/OS/WSL versions, dependency
-versions, storage backend, selected model, route, tool outcome, completion and cancellation status
-and sanitized error codes, with no tokens or account identifiers (L06). Do not exhaust the plan's
-allowance to test quota handling; the offline faults cover it. A missing host, secure store, grant
-or model is recorded as blocked or not run, never passed.
+This is the owner walkthrough for **ChatGPT subscription** sign-in and model selection. It is
+separate from the developer UI's [Owner checks](#owner-checks), which cannot sign in to ChatGPT.
+Run only with the account owner's authorization and non-sensitive synthetic inputs.
+
+**Choose the install for the test.** For a checkout smoke test, install `-e '.[chatgpt]'` with
+`python -m pip` in the checkout's `.venv`. For formal acceptance, build from the committed source
+with `python scripts/build_release.py --smoke --smoke-extra`, record its commit and SHA-256, and
+install the **same checksummed wheel with `[chatgpt]`** into a clean `.venv` on native Linux and
+then Windows 11 with WSL2. Pass the absolute wheel path with `[chatgpt]` appended as one quoted
+argument to `python -m pip install`. Verify the hash on both hosts and record `python -m pip freeze`.
+Run the helper from the matching checkout with the wheel environment active, not an editable install.
+
+1. **L01 — Sign in and grant access.** From the repo root in an interactive terminal:
+
+   ```bash
+   unset OPENAI_API_KEY OPENROUTER_API_KEY
+   trial_dir="$(mktemp -d)"
+   python examples/chatgpt_plan.py --state-dir "$trial_dir"
+   ```
+
+   Approve the browser prompt and check `L01_status` for both `signed_in: true` and
+   `plan_access_granted: true`. If the browser doesn't open, open the printed authorization URL
+   locally; don't share it. On WSL2 the browser returns to the WSL2 loopback listener; don't bind
+   publicly or disable security. Keep the trial profile ID private for step 4. If Linux Secret
+   Service is unavailable, record secure mode as blocked; use `--storage session` with a fresh
+   trial directory for a separate smoke test. Session mode cannot verify restart persistence.
+2. **L02 — Select Codex and verify a plain turn.** At `Choose a listed model slug:`, paste an exact
+   Codex ID from `L02_catalog` if present. You can also pass a known catalog ID with `--model`;
+   the helper checks it against the current catalog before sending a prompt. No Codex ID means
+   that part is blocked, not passed; choose another listed model to continue the other checks.
+   For a usable greeting, check `L02_plain` for nonzero
+   `text_chars`; the helper reports length, not the reply. A catalog entry alone is not a pass.
+3. **L03–L04 — Check tools, streaming and Stop.** `L03_tool` must show `json_ok: true` and
+   `second_turn_clean: true` for the synthetic `read_evidence` round trip. Check `L04_callbacks`
+   for nonzero `fragments` and `L04_stop` for `stop: "cancelled"`. A skipped tool call or
+   `completed_before_cancel` does not verify that check. Inspect the records, not just the exit code.
+4. **L05 — Restart, try GPT, and sign out.** In the same shell, with the same directory, launch
+   a new process using the private profile ID printed in step 1:
+
+   ```bash
+   read -r -p 'Trial profile ID: ' profile_id
+   python examples/chatgpt_plan.py --state-dir "$trial_dir" --profile-id "$profile_id" --sign-out
+   ```
+
+   Verify the signed-in secure profile is reused **without** a browser sign-in. Choose a listed
+   GPT model this time and check `L02_plain` again. If none is listed, record that model test as
+   blocked and use an available model for the sign-out exercise. The helper reaches sign-out only
+   after the inference exercises finish; do not infer cleanup if `L05_sign_out` is missing.
+   If an inference error prevents cleanup, use `ChatGPTAccounts.sign_out()` on the trial profile
+   directly (see the [sign-out notes](README.md#chatgpt-plan-optional)).
+   Record `local_cleared`, `restart_safe` and `remote_confirmed` separately and follow the
+   helper's revocation instructions if remote confirmation is missing. Record renewal as not run
+   unless its timing allowed it. Never delete the owner's normal credentials.
+5. **L06 — Save sanitized evidence.** Record the commit, wheel SHA-256, Python/OS/WSL and
+   dependency versions, storage backend, selected models, route, completion/tool/cancellation/sign-out
+   outcomes and safe error codes per platform and storage mode. Omit tokens, authorization URLs
+   and profile/account identifiers. A missing host, secure store, grant or model is blocked or
+   not run, never passed. Don't exhaust the plan allowance to test quota handling; offline faults cover it.
 
 ## Owner checks
+
+For ChatGPT subscription sign-in and Codex/GPT selection, use [ChatGPT plan live acceptance](#chatgpt-plan-live-acceptance-042-l01l06) instead.
 
 The owner checks are a fixed battery of live checks in `ui/owner_checks.py`, built only on
 modelSpell's public API. The developer UI and `pytest -m live` run the same code. Prompts, token
