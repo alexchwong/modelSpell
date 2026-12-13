@@ -1,0 +1,330 @@
+# 🟥 ModelSpell ChatGPT login diagnostics and automated verification v1.1
+
+**ADP REVISE SPEC · 1.2.4 · Risky · 13 December 2026 · Proposed for owner approval**
+
+## 🟨 Owner summary
+
+**Build the WSL2 diagnostic first.** The CLI and UI would show storage mode and a safe failure category, then let the owner retry the same registration. The original cause remains unknown.
+
+**Preserve every identity check.** CI would use synthetic accounts. `--auth-only` would stop before listing models. `--verify-saved` would list them without prompting and require both `--model` and `--allow-inference` for inference. Keep existing app names and defer native Windows credential storage.
+
+**Proposed for approval** · Add nine identity and five storage diagnostics, correct malformed-input and uncertain-renewal errors, keep `--profile-id` as the only CLI selector, and require Chromium on pull requests and `devel` without adding a publication gate. Live access requires separate authorization.
+
+## 🟨 Revision record and decisions
+
+**Basis** · [Complete v1 at 40afe0d](https://github.com/alexchwong/modelSpell/blob/40afe0da6ede9217e7b1900e08ebbe68f49f383a/docs/modelSpell_chatgpt_login_verification_v1.md.txt) · [Review at d12c83d](https://github.com/alexchwong/modelSpell/blob/d12c83d19516718b1eb242bd43bdab510d77e16f/docs/modelSpell_chatgpt_login_verification_v1_review.md.txt) · [Inspected devel at 353177b](https://github.com/alexchwong/modelSpell/tree/353177b2c7c6a7afa70ea1e3562dd7fe0c5bb68a). The two intervening commits on `docs/chatgpt-login-verification-v1` add only these documents. This complete revision supersedes the **proposal** in v1. The separate 0.4.2 component spec also has a version 1.1.
+
+**Since the approved developer UI and downstream guide v3** · Add library error reporting, CLI modes, recovery in the existing UI and a synthetic browser check. The owner approved the UI and guide against `b4fa185`. That approval did not include these library, CLI or CI changes. The proposed corrections also cover malformed input escaping validation and an uncertain refresh reported as a transport failure. After an ambiguous rotation, a caller catching only connection errors will need to handle the existing uncertain-renewal auth error. Preserve the state format, authorization checks, explicit consent, restart behavior, existing release criteria and downstream API usage.
+
+**Since v1** · Move the narrow diagnostic and its tests first. Reduce 22 identity labels to nine, retain five storage labels and specify ambiguous failures. Drop `--sole-profile` and the callback copy edit. Define how an already signed-in profile behaves. Make the two new browser races executable, retain broader lifecycle checks and keep the browser download out of publication. No relaxation of account selection, trust, credential protection, inference opt-in, live evidence or failure recovery.
+
+### Scrutiny of the committed review
+
+Evidence refers to the baseline above. §1 distinguishes observations from hypotheses. The verdicts below resolve the review within this proposal.
+
+| Finding | Disposition and reason | Result |
+|---|---|---|
+| M1 · sequence | **Modify.** Early diagnosis is valuable. `chatgpt.py:1202–1240` and the synthetic comparisons in §1 disprove the claim that printing `str(exc)` reliably identifies the check. A returning-client retry can also miss a first-issuance defect. | Start with R1 and the R2 authentication-only path. Permit early V01 with specific prior authorization. Never wait for it while independent offline work remains. |
+| M2 · public vocabulary | **Modify.** Separate local branches can distinguish several failures that share `ValueError`. That does not justify a public value per branch. Future `iat` and `nbf` can be indistinguishable. Audience and multi-audience authorized-party checks have different protocol implications. | R1 groups failures by recovery or protocol decision, keeps `azp` separate and defines a fallback. The diagnostic is advisory. |
+| M3 · publication | **Modify.** `release.yml` needs the reusable `tests.yml` jobs. An unconditional step would gate release of a library whose wheel excludes the UI. The suggested choice between a release gate and another workflow overlooks a step condition. | R4 limits browser setup and execution to PRs and `devel`. Existing tests still run on `main` and for publication. Accept the loss of a fresh browser run on `main`. Use one pin. |
+| M4 · browser coverage | **Modify.** The harness gap is real. `index.html:317–349` guards stale status, but its catch overwrites the notice. Clearing the attempt also releases the start button before a reload settles. Merely extending the `busy` branch leaves both problems. | A07 and two A08 cases use one Chromium script. Keep v3 and HTTP checks for the other states. No claim that HTTP proves draft behavior. |
+| M5 · profile IDs | **Modify.** `_plan.py:30–32` makes the ID a local selector. `DEVEL.md` L01/L06 still requires privacy. An ordinary non-JSON line can enter a redirected log. | Remove the extra selector, list candidate IDs privately when needed for recovery, and keep the saved verifier free of IDs and prompts. |
+
+| Finding | Disposition and reason |
+|---|---|
+| O1 | **Accept.** Use **OIDC discovery** for issuer metadata and **catalog** for `list_models`. Their failure boundaries differ. |
+| O2 | **Accept.** `_complete_sign_in` writes registration metadata in both modes. R3 explains what survives exit. |
+| O3 | **Accept.** `_on_callback` already acknowledges receipt and directs the user back. Clarify the result in the clients and docs. Leave that page alone. |
+| O4 | **Accept.** A02 distinguishes the UI's local POST tab from navigation to the provider. Storage can fail inside that tab. |
+| O5 | **Accept.** An unnecessary new authorization can change the generation. R2 refuses it for a usable login and points to saved verification. |
+| O6 | **Modify.** Initial OIDC transport failures need safe client handling. A refresh returning an ID token can hit the same code after the refresh token was consumed. §1 and R1 distinguish those cases. |
+| O7 | **Defer** a wholesale component spec reissue. `.clinerules` rule 3 concerns NEWS and versioning. It does not require renumbering that document. §5 uses a focused contract amendment linked from v9. |
+
+### Decisions carried forward
+
+- **D1 · Timing.** Default to offline-first work. An earlier owner-authorized V01 is optional and scoped to one named host, directory, registration type and attempt. Spec approval alone grants no live access. No request for human action while independent automation remains.
+- **D2 · Compatibility.** Approve the optional field, R1's nine plus five values and narrow exception corrections for malformed inputs and ambiguous rotation. R2 preserves full option names and disables abbreviations. Scripts relying on inferred option prefixes must use the full names. Suppress the legacy profile-ID line when redirected.
+- **D3 · CI.** Approve the conditional required step in the existing workflow. A browser failure fails its selected job. There is no new browser prerequisite in the release workflow and no branch-protection change.
+- **D4 · Privacy.** Resolve as a local display rule under existing L01/L06. Keep IDs private without treating them as proof of access. No new credential or selector.
+
+Approving this exact revision adopts these defaults for later implementation. D1 live access, publication and any widening of trust require separate authority.
+
+## 🟦 1. Purpose, baseline and evidence
+
+The owner reported that setup appeared silent, both clients hit `secure_storage_unavailable`, and the CLI reached the provider with `--storage session` on WSL2. Consent for **modelSpell trial**, an email and the close-window page were followed by `identity_invalid`. No models or inference were observed. The UI's launch flags are unknown. The goal is to distinguish these failures, make the first retry work, and test repeatable behavior automatically without uploading a personal session or spending plan allowance by default.
+
+**Authority and scope.** Use `alexchwong/modelSpell` branch `devel` at `353177b2c7c6a7afa70ea1e3562dd7fe0c5bb68a`. Current contracts are `docs/modelspell_v1_spec_v9.md`, the superseding ChatGPT provisions in `docs/modelspell_0.4.2_chatgpt_plan_spec_v1.1.md` §§4–10, v3 as implemented in `ui/` and `docs/dependency_integration.md`, `.clinerules` and `DEVEL.md`. The owner's proposed automation split informs this design. Claims about other projects create no dependencies.
+
+| Evidence | Consequence |
+|---|---|
+| `modelspell/chatgpt.py:598–680,1186–1288` | The callback confirms receipt. An issued client is saved provisionally before exchange. A returned handle follows exchange, response parsing, OIDC discovery, signing-key retrieval, token validation and local commit. A grant email establishes neither local success nor plan usability. |
+| `examples/chatgpt_plan.py:29–50,96–152`, `ui/server.py:62–128` | The CLI drops most detail, can launch a browser for unusable saved state, and prints a URL on launch failure. Its normal exit mostly reflects the tool result. The UI gives a generic identity message. |
+| `modelspell/chatgpt.py:79–128,726–780,920–978` | Storage setup currently collapses distinct failures. A probe exception can look like a locked collection. Session mode bypasses Secret Service. A session login cannot establish secure persistence. |
+| `ui/index.html:384–445`, `ui/server.py:234–255,268–301` | The page reloads status for `busy` but misses an unsuccessful first validation. The server refuses a second profile-less start and selects the sole provisional profile on reload. The prior synthetic Chromium run at this baseline reproduced `unknown_profile` and recovered by reopening settings. |
+| Existing tests and helper | `tests/chatgpt_fake.py` supplies loopback OAuth, signed identities and a file-backed fake keyring. `test_chatgpt_auth.py` already covers process contention. The v1 saved-profile probe counted one catalog GET and five Responses POSTs without a prompt or browser. `tests/test_ui_chatgpt.py` covers HTTP. The page itself needs browser coverage. |
+| Package and automation | `pyproject.toml` excludes the UI from the wheel. Ubuntu 3.10/3.13 require the optional extra and macOS 3.10/3.13 use the base install. All run offline pytest and wheel smoke. `release.yml` calls `tests.yml` on `main` and requires those jobs. |
+
+**Independent checks for this revision.** Linux Python 3.13.18, PyJWT 2.15.1, oauthlib 4.0.1, keyring 25.7.0. The five baseline suites in §4 passed **187 tests** with the extra required. Additional in-memory and temporary-directory probes used only the existing local fake, generated signatures and invented accounts.
+
+- Repeated eight failure cases with PyJWT 2.8.0 (declared floor) and 2.15.1. In both versions `MissingRequiredClaimError.claim` distinguishes a missing nonce at the validator boundary. The outer text loses that information. Removing either `nonce` or `iat` produced `MissingRequiredClaimError` in the same wrapped text. A future `iat` or `nbf` gave `ImmatureSignatureError`. Wrong key ID and disallowed algorithm both gave `ValueError`. A malformed `iat` gave `InvalidIssuedAtError`. Neither the class name nor the broad reason can identify every check.
+- A signed token with a non-ASCII nonce raised an uncaught `TypeError` at string comparison. All 16 cases left one signed-out registration each. New session managers reused those IDs successfully with fresh valid attempts, without catalog or Responses calls. A separate direct callback-handler check with non-ASCII state raised `TypeError` and left the attempt pending. The subsequent valid callback succeeded.
+- A synthetic failure fetching OIDC metadata at first login surfaced as `ConnectError` and left a signed-out registration. A fresh manager forced to renew against a fake that consumes the old refresh token and returns an ID token surfaced the same exception when metadata retrieval failed. Local status then said `renewal_uncertain`. A future-dated refreshed ID token already gave `renewal_uncertain` immediately. Reopening either uncertain case refused reuse with zero further requests. The ordinary fake refresh omits the ID token, so it misses this distinction.
+
+**Limits.** The checkout declares 0.4.2 and remote 0.4.x tags observed end at v0.4.1. Recheck publication before release. The owner's exact wheel, dependencies, session bus and clock offset are unknown. No live sign-in, Windows browser, Secret Service qualification, provider contract refresh or Actions run was performed for this revision. The Python Playwright setup and hosted popup interception remain to be verified. The five-second leeway makes UTC worth checking only as a hypothesis. Nothing yet identifies a WSL-specific defect or justifies different trust rules.
+
+### Five-step audit
+
+1. **Question.** Determine which operation failed and whether the same registration can recover. A callback, identity, grant, catalog and inference are separate observations.
+2. **Delete.** Omit a second OAuth implementation, raw exception output, a sole-profile switch, a callback rewrite, a new workflow, personal credentials in CI and scheduled paid probes.
+3. **Simplify.** Reuse the public manager, error type, example, fake, browser page, existing UI request guards and offline/live categories.
+4. **Accelerate.** Build R1 and the authentication-only portion of R2 first. Exercise failure and retry through the real entry point before wider coverage. Use R5 for early evidence if available.
+5. **Automate.** Cover repeatable behavior with signed synthetic inputs and one browser script. Keep real consent local. Automate a real saved check only within its explicit permission.
+
+## 🟦 2. Behavior proposed for approval
+
+### R1 · Safe and actionable error categories
+
+Add the optional keyword-only `diagnostic: str | None = None` and matching attribute on `ChatGPTAuthError` in `modelspell/_plan.py`, exported as today through `modelspell.chatgpt`. Preserve existing constructor calls, hierarchy, fields, reasons, provider codes, status and exports. Do not change `ChatGPTStatus`. Preserve lazy imports. Only the following fixed reason and diagnostic pairs may contribute detail to user-facing messages. For absent, unknown, incorrectly typed or mismatched values, use the safe reason alone or a fixed generic fallback. Callers continue to base authorization on validated handles, status and grants.
+
+| Existing reason | Diagnostic | Evidence and action |
+|---|---|---|
+| `identity_invalid` | `signing_keys_unavailable` | Retrieval of the trusted signing keys failed at the transport or service boundary. Check connectivity and service availability. |
+| `identity_invalid` | `signing_key_or_signature_rejected` | Disallowed algorithm, unusable key set, no suitable key, weak key or bad signature. Refuse. Check the signing contract. |
+| `identity_invalid` | `issuer_mismatch` | Issuer rejected during token verification. Check the issuer contract. |
+| `identity_invalid` | `audience_mismatch` | Expected issued client rejected as audience. Distinguish initial and returning cases in R5. |
+| `identity_invalid` | `authorized_party_mismatch` | Multi-audience token failed the existing `azp` check. Inspect that separate rule. |
+| `identity_invalid` | `nonce_invalid` | Required sign-in nonce missing, malformed or mismatched. Start a fresh transaction on the same registration. |
+| `identity_invalid` | `token_expired` | Validator rejected expiry. Compare UTC, then use a fresh attempt when authorized. |
+| `identity_invalid` | `token_not_yet_valid` | Future `iat` including the explicit local check, or premature `nbf`. Compare UTC. Do not assert which caused a shared exception. |
+| `identity_invalid` | `token_invalid` | Other missing claims, malformed dates or token, invalid subject or session reference, unclassified refusal. Report the category without values. |
+| `secure_storage_unavailable` | `storage_dependencies_missing` | Missing storage import. Install the ChatGPT extra in the active environment. |
+| `secure_storage_unavailable` | `session_bus_unavailable` | Cannot reach the session bus. Check the Linux user session and D-Bus. |
+| `secure_storage_unavailable` | `secret_service_unavailable` | Bus reached but Secret Service unavailable. Check or start the service. |
+| `secure_storage_unavailable` | `collection_locked` | Positive lock result. Have the owner unlock the collection. |
+| `secure_storage_unavailable` | `storage_unavailable` | Unqualified backend, ambiguous probe, other access or persistence failure. Explain secure prerequisites and explicit session limits. |
+
+Classify in `modelspell/chatgpt.py` using trusted branch context and documented exception types, never string parsing, private exception chains or inspection of unverified payloads to infer a cause. Distinguish a missing required nonce by comparing the validator's structured claim field to that single constant. Never emit the field. Prefer a generic category when the dependency gives insufficient evidence. Preserve the existing status-only generic storage result. Distinguish missing OAuth/JWT support (`ConfigError`) from storage imports. Preserve bounded operations, including on storage failure. No extra network probes or unlocking.
+
+**Validation and failure boundaries**
+
+- Keep fixed endpoints, HTTPS verification, redirect refusal, trusted OIDC origin, RS256, trusted key selection, RSA strength, signature, issuer, issued-client audience, authorized party, nonce, subject binding, session reference, required claims and time checks with the same leeway. Never try a second audience or relax a check to improve diagnostics. Invalid nonce types or non-ASCII values must fail safely before constant-time comparison. Reject malformed callback state without consuming the valid transaction or dumping an exception. Preserve exact state and PKCE checks.
+- Leave `discovery_invalid`, exchange and token-response failures, `identity_mismatch`, denial, expiry and cancellation distinct. Initial OIDC transport failure stays a transport failure with safe client text. Keep existing callback wording. Show that the result is pending until `wait()` returns a validated handle and local status confirms it. An identity-only grant is a separate outcome.
+- In `_renew`, once a refresh may have been consumed, an unusable successor, including failed OIDC transport while validating a returned ID token, must surface as `ChatGPTAuthError(reason="renewal_uncertain")` under the component contract §5.4. Preserve the in-progress marker and require explicit reauthorization. No identity detail may mask the uncertainty. Scope the correction to successor validation. Keep proven pre-send recovery, terminal invalidation, storage quarantine, reduced grants, sign-out fencing and normal catalog transport errors separate. No unconditional discovery prefetch, resend or new trust rule.
+
+### R2 · Diagnose and verify with the existing CLI
+
+Extend `examples/chatgpt_plan.py` using public APIs only. Parse modes and full option names before storage, browser or network work. Require `--state-dir PATH` as today. Default to secure storage. Refuse nonempty `OPENAI_API_KEY` or `OPENROUTER_API_KEY` without echoing values. Reject unknown, abbreviated, conflicting or ambiguous options, including duplicate selectors or models, with sanitized usage. Never fall through to the interactive exercise after failure.
+
+| Invocation | Permitted work |
+|---|---|
+| Neither new mode | Preserve the current interactive or scripted exercise, full `--storage`, `--profile-id`, `--model`, `--sign-out` options, L01–L05 records and exit convention. A chosen model authorizes the existing full exercise. Explain that this is the legacy path. |
+| `--auth-only` | One interactive sign-in with secure or explicit session storage, callback, exchange, validation and local status. Stop before the catalog even on success. No model, inference opt-in or sign-out. |
+| `--verify-saved --profile-id ID` | Secure storage only. Resolve exactly the selected registration, check local status and plan access, then request the catalog once. No prompts, browser, registration creation, consent, inference or sign-out. |
+| `--verify-saved --profile-id ID --model SLUG --allow-inference` | Same checks, then the existing bounded L02–L04 sequence for that exact listed slug. The model and permission must appear together in saved mode. |
+
+The new modes exclude each other. `--allow-inference` is valid only with saved verification. `--sign-out` remains legacy only. Preserve full-name legacy invocations with unambiguous arguments. Avoid argparse errors echoing arbitrary input. No fallback to another account, model, billing path or provider.
+
+**Registration selection**
+
+1. Resolve in the chosen app and storage mode via `list_profiles()` and `status()`. An explicit unknown ID always blocks. For `--auth-only` without an ID, start a new registration only when there are zero matching registrations. Otherwise stop with selection guidance even when there is just one. Never infer which account has permission to act.
+2. For `--auth-only --profile-id ID`, start a fresh sign-in on that profile for `signed_out` (including a provisional registration), `reauthorization_required` or `renewal_uncertain`. Never repeat a consumed code. For `ready` or `renewal_needed`, block without a browser, exchange or generation change and point to `--verify-saved` for secure state. For `identity_only`, explain explicit plan consent through the owning app's `start_sign_in(profile=..., reconsent=True)` after a user request. For incomplete cleanup or storage failure explain the required recovery first. No implicit reconsent.
+3. In saved mode reject a missing or empty directory before opening a manager, which would otherwise create state. Reject wrong-app state, absent or unusable registration, locked storage, expired nonrenewable credentials, uncertainty, invalidation, pending cleanup or missing plan grant before catalog dispatch. Never call `start_sign_in`. Allow normal locked renewal only when due. Respect `earliest_refresh_at`. Stop on reduced permission before sending further plan traffic. Do not force expiry or edit credentials.
+4. In authentication-only mode, show the opaque local ID privately after success or failed validation when a registration exists. Re-list via the public manager after failure. If the ID was omitted for existing registrations, list the locally selectable IDs without labels or identity details. Never replace the original diagnostic with a secondary listing failure. Show IDs only on a private interactive terminal outside JSON, including for legacy runs. Scripts relying on the old redirected human-readable ID line must use a previously selected ID from private state. The saved verifier never prints IDs. See V01 for recovery from a pre-upgrade failure.
+
+**Progress and evidence.** Flush a first record with safe version information, mode, effective storage and action before manager setup, even through a pipe without `-u`. Report the consent name before authorization, browser launch outcome, waiting, returned result and last reached step. Do not claim to observe internal stages hidden by `wait()`. Separate private interaction from JSON. If browser opening fails, allow a URL only on explicit request at a trusted local terminal. Otherwise cancel the attempt with retry instructions. Never emit a URL in redirected output, reports or errors. Close listeners and managers on every exit.
+
+End each accepted new-mode invocation with one JSON summary containing mode, storage, requested scope, overall outcome, fixed reason and diagnostic when available, and separate step outcomes for identity, plan, catalog, plain turn, tool round trip, stream and Stop. In saved mode identify identity and grant results as local status checks. Report current usable catalog slugs on successful listing. Restrict fields and values, handle unknown diagnostics safely and never echo raw exceptions, payloads or tracebacks. Unrequested or unreached steps are `not_run`. A later failure cannot erase earlier results. Keep progress legible under redirection. Catch expected configuration, authorization, storage, transport, cancellation and request failures safely. Handle the specific auth and request errors before the shared `ModelSpellError`. Use safe fixed text for a transport failure during `wait()` without guessing a specific endpoint.
+
+| Exit | Overall result for new modes |
+|---|---|
+| 0 | `passed` only when all requested checks pass. An authentication-only pass includes verified identity and plan grant. |
+| 1 | `failed` for a validation refusal such as `identity_invalid`, protocol violation, malformed catalog, incorrect result or failed operation including partial-response failure. |
+| 2 | Usage or unsafe environment, before side effects. A rejected parse or unsafe environment need not produce a JSON record. |
+| 3 | `blocked` for missing prerequisites, missing selection, already usable auth-only profile, consent denied, cancellation, login timeout, absent grant, unavailable service or store, reauthorization, empty catalog or unlisted model. `inconclusive` for completion before Stop. An actual failed check takes precedence. A network failure before a verified result blocks the affected step. Authorization uncertainty blocks reuse. |
+
+**Inference budget.** In the opted-in saved exercise, require a clean nonempty greeting, exactly one clean `read_evidence` call with the expected `item-007` argument, a continuation bound to its call ID and the locally checked JSON answer with colour `blue`, a clean stream with nonempty text fragments and actual cancellation after text. Execute only that read-only synthetic function. Stop on the first failed prerequisite. At most five Responses POSTs in total, with no retry or cleanup call. Completing before cancellation is inconclusive. Leave the session available unless the protocol invalidates it.
+
+**Consent names.** Keep `modelSpell trial` for the CLI and `modelSpell developer UI` for the UI. The directory manifest binds the app name and host ID. Renaming can strand existing registrations. Only new registrations send `agent_name_hint`. OpenAI controls presentation. Downstream apps such as `agentWiz` and `agentSpell` supply their own stable names and private state directories. Never share, import or export credentials across apps.
+
+### R3 · Make the UI recover on the first retry
+
+- In `ui/server.py` and `ui/index.html`, show **Secure · Linux Secret Service** or **Session · credentials cleared on exit** from server configuration at startup and in settings, including initialization errors. Carry storage, fixed reason and safe diagnostic through authorized status and attempt error responses, including failed manager construction. Do not initialize the manager just to display the mode. Explain that session exit clears in-memory credentials. Private registration metadata including the issued client and, after validation, subject and available account details can persist. Exit does not revoke remote consent.
+- Show specific secure-storage actions and the explicit relaunch command `python -u -m ui --chatgpt-storage session`. Mention `--chatgpt-state-dir PATH` when an override was used, with a placeholder for the private path. No automatic downgrade, service manipulation, manager replacement or mode-changing endpoint.
+- When an attempt ends unsuccessfully, keep the original diagnostic and reload the current registration list once **without a catalog request**. Retain explicit account choice. Disable new starts and consent during reconciliation. If status fails, preserve the failure, offer **Retry status** and continue to block a blind start. A polling error alone does not prove the worker ended. Reconcile a still-active attempt through the existing pending/reopen path without starting another worker.
+- When the prior list was empty and status now returns one provisional registration, offer **Sign in again** on it immediately. For a confirmed empty list after denial, cancellation or expiry, offer first sign-in. Multiple profiles require selection. Preserve earlier saved settings. Discard stale work after a source, account, attempt, dialog or sign-out change. An old failure must never displace a newer draft or its notice.
+- Keep one worker and one live attempt. Retry only on explicit action with new state, nonce, verifier and code. Load models automatically only after confirmed grant for the current selection. Preserve identity-only status and **Grant access** on that profile. Keep Save, explicit Send, Stop, no persisted model choice, protected local POST and 303, no referrer, opener isolation and separate sign-out outcomes. Never auto-send a model request.
+
+### R4 · Automate the gaps in the existing offline workflow
+
+1. Extend existing pytest and installed-wheel coverage where it observes the relevant behavior. Use `tests/chatgpt_fake.py`, `tests/conftest.py`, the private transport and storage seams, generated keys, invented identities and temporary state. Preserve the real parser, OAuth construction, callback listener, token validation, persistence decisions and HTTP requests. Include signed cases built with explicit expected fields independent of the fake's happy-path echo of the request. For initial issuance the expected audience is the issued client. A token addressed only to the bootstrap client is a refusal case under the current contract.
+2. For CLI tests drive the actual argument parser and entry point. For restart coverage use separate processes against one synthetic service, temporary metadata and the existing file-backed fake keyring containing invented credentials only. Install test replacements before invoking the helper. Forbid real browser launch, real Secret Service, prompts and non-loopback application traffic in those tests. Never route testing through a production flag or environment override.
+3. Run A07 and both A08 scenarios in `scripts/check_chatgpt_browser.py` against the real `UIServer` and HTML/JavaScript. Use ephemeral Chromium contexts. Install browser-context interception before the first navigation, including the first popup request. Permit required loopback requests only. Fulfill the exact expected authorization navigation locally after checking it against the pending transaction without logging it. Fail unexpected destinations. Deliver the callback through the real listener via `fake.browser`. No simulated success, attempt result or registration snapshot. In A08 alone allow delaying a genuine response or aborting one specific post-failure registration-status request. Distinguish that request from polling with `attempt_id`. Bound waits by observable events and clean up workers, listeners and browsers on all exits.
+4. Use Python Playwright, installed separately after core checks on the **existing Ubuntu 3.13 job** in `.github/workflows/tests.yml`. Verify a compatible version and the popup interception on that runner during implementation. Keep one exact test-only pin in `scripts/requirements-chatgpt-browser.txt` referenced by CI and `DEVEL.md`. Keep Playwright and Chromium out of the package, released extras and ordinary pytest. The earlier scratch check used Node Playwright. It did not validate this Python setup.
+5. Apply the following step condition to **both installation and execution**, or combine them in one conditional step. Under the current release workflow only `main` enters its reusable tests. The positive event filter excludes both direct `main` runs and release-called runs. Preserve `workflow_call`, the entire matrix, permissions, timeouts, visible skips and both smoke paths. No change to `release.yml`. Fail the selected job on missing dependencies, skip, timeout or failed assertion. No `continue-on-error`.
+
+```yaml
+if: >-
+  matrix.os == 'ubuntu-latest' && matrix.python == '3.13' &&
+  (github.event_name == 'pull_request' ||
+   (github.event_name == 'push' && github.ref == 'refs/heads/devel'))
+```
+
+### R5 · Resolve the actual provider discrepancy from evidence
+
+**Order.** First obtain a failing synthetic sign-in, a safe diagnostic, and a successful same-registration retry through `--auth-only`. Check the storage and disclosure cases relevant to this path and smoke the installed diagnostic build before any real use. If the owner has already authorized and can run V01, use that evidence immediately. Otherwise continue all independent R2–R4 implementation, tests, documentation and packaging. Request owner participation only when no independent automated task remains. An unavailable host blocks that investigation and its qualification alone. Do not condition offline delivery on owner interaction.
+
+Treat initial issuance and returning sign-in separately. Record only safe observations under V05. Compare UTC when relevant. Check the current official [open-source sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) and [token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference) for the failed check. The component contract cites these sources. Their current contents need verification before relying on a provider-specific change. Absence of a documented `azp` example does not authorize dropping validation.
+
+- For a proven local prerequisite issue, correct the runbook and retest with permission after the owner restores it. Never change the clock, restart WSL or unlock the keyring automatically.
+- For a confirmed defect within the approved contract, reproduce it with independently constructed synthetic input, add a failing regression, correct the narrow mapping or logic and retest adjacent refusals. Repeat the affected path on a clean candidate with permission. Diagnostic success on intermediate bytes cannot qualify different final bytes.
+- If a proposed fix widens trusted issuers, audiences, keys, algorithms, destinations, time windows or credential access, or removes any required check, stop that change for independent security review and explicit approval. Continue independent work. Insufficient evidence leaves the issue open. No raw-token capture, guessed protocol, validation bypass or blanket retry.
+
+## 🟥 3. Protected assets, failures and recovery
+
+| Boundary and blast radius | What must never happen | Required safe outcome |
+|---|---|---|
+| Developer machine ↔ CI, browser automation and logs | Copy an owner's state, cookies, keyring, credentials or account metadata into CI, reports, traces or fixtures. Let a fake test contact a real provider. | Isolate all auth test inputs. No personal secrets or authenticated browser profiles in Actions. No live command on push, PR, release or schedule. Dependency downloads are separate from exercising authentication. |
+| Browser ↔ UI server ↔ authenticator | Treat a callback as proof of identity, expose a returning ID-token hint or launch token, accept a replay, or replace a working binding after failure. | Retain authenticated loopback routes, exact destination and callback checks. Keep sensitive URLs in the intended navigation or explicit private manual handoff. Reject invalid input before commit. Keep untrusted text out of HTML. |
+| App ↔ local registration and storage | Rebind the owner to a different account, write credentials in plaintext, silently fall back, resurrect a signed-out generation or reuse a possibly consumed refresh token. | Preserve app/host/storage binding, signed-in generation, locks, rotation, fencing and cleanup. A provisional ID may persist without a trusted identity. Keep unrelated profiles intact. Require explicit recovery after uncertainty. |
+| Saved login ↔ real service and plan allowance | Enter paid or quota-consuming model work from a diagnostic, try another route, account, model or billing source, or claim success after a partial response. | Enforce mode, grant and catalog before dispatch. No automatic retries. Stop prevents further steps. Cancellation cannot guarantee the service stopped processing an already-sent request. |
+| Internal errors ↔ terminal, page and artifacts | Leak raw claims, codes, verifiers, hints, nonces, state, tokens, secrets, URLs, exception text, identifiers, prompts or tool contents into diagnostics. | Allowlist fields and fixed values. Separate local account selection from evidence. No unsanitized traces, HTTP dumps, HAR, screenshots, recordings or stored browser profiles. Check failing paths with sentinels. |
+
+Limit rollout to the existing optional ChatGPT integration and repository tools. There is no state or credential migration. A code defect can affect every downstream app using the optional auth module, even though the CLI and UI do not ship. Keep imports inert, base installs dependency-free and other provider behavior unchanged.
+
+**Rollback.** Stop new runs, cancel pending attempts and close managers. Revert the affected changes through normal version control on an isolated branch. Before publication, use the prior checkout for regression comparison or disable the trial integration. Keep the prior qualified base release available for ordinary routes. After publication, use a new corrective version for changed payloads. Never move tags or restore old refresh-token copies. Preserve the app directory and registration metadata for deliberate reauthorization. If cleanup is desired use `accounts.sign_out(profile)` for the intended registration only and verify `local_cleared`, `restart_safe` and `remote_confirmed` independently. Retry incomplete cleanup. If revocation is unconfirmed, including a failed initial validation with no usable local credential, direct the owner to [ChatGPT access management](https://chatgpt.com/settings/usage). Code rollback cannot undo remote consent, transmitted data or consumed allowance.
+
+## 🟩 4. Acceptance contract
+
+A01–A10 are **future offline acceptance**. Use no owner credentials, actual Secret Service or external provider. Reuse existing checks where they prove the specified result. A matching test count alone is insufficient.
+
+| ID | Exercise | Required observation |
+|---|---|---|
+| A01 · R1 | Generate valid and invalid initial and returning tokens, one change at a time. Cover every identity value, missing nonce versus missing `iat`, non-ASCII nonce and callback state, malformed token, dates, key retrieval versus rejection, wrong signature, issuer, subject, session reference, bootstrap-only audience, multiple audiences with wrong `azp`, changed subject and corrupted OIDC metadata. | Positive cases commit the correct handle. Missing or non-ASCII nonce gives `nonce_invalid`, absent or malformed `iat` gives `token_invalid`, future `iat` and `nbf` each give `token_not_yet_valid`. Malformed state is refused without consuming the attempt. Wrong subject binding remains `identity_mismatch`. Initial OIDC transport, `discovery_invalid` and failed exchange remain distinct. Refusals preserve prior valid accounts and send no plan traffic. Check old constructor calls and generic handling of unknown detail. |
+| A02 · R1/R3 | Isolate missing OAuth/JWT support, missing storage imports, inaccessible bus, unavailable service, locked collection, ambiguous failure and a store locking between UI startup and login. Run default, explicit secure and explicit session modes. | Effective mode and accurate action shown even on construction failure. On pre-authorization storage failure the CLI never launches a browser. The UI may open a loopback tab but never redirects to the provider. Session mode avoids secure records, persists no credentials and restarts signed out with registration metadata intact. Other routes still work without the extra. |
+| A03 · R2 | Capture the helper through a pipe without `-u`. Hold callback until the first record arrives. Exercise success, grant missing, denial, cancellation, timeout, browser refusal, invalid identity and a new process retry by ID. Include zero, one and multiple registrations, and an already usable selection. | Progress arrives promptly. No automatic URL disclosure, catalog or inference. Invalid first validation leaves one signed-out registration. Its ID is recoverable privately. With existing registrations an omitted ID blocks. An explicit matching ID retries the same issued client with fresh transaction values. A ready selection blocks without renewal, consent or generation change. Check cleanup on every exit. |
+| A04 · R1/R2/R4 | Start a second process with a usable fake secure record. Forbid input and browser. Test a normal catalog check, renewal due, a future `earliest_refresh_at` and concurrent reuse. Separately script a consuming refresh returning an ID token on a manager with cold OIDC cache. Fail metadata transport or token validation after exchange. | Ready means one catalog GET, zero refresh and zero inference. When due, one refresh persists one reusable successor. No early rotation. Post-exchange failures return `renewal_uncertain` immediately and on reopen, with no catalog, dispatch or replay. Retain proven pre-send, terminal, persistence and sign-out race regressions. |
+| A05 · R2 | Exercise invalid combinations, abbreviations, ambiguous selectors, API-key variables, absent or empty directory, wrong app, unknown ID, session saved mode, locked or unusable record, pending cleanup, reduced grant, no available model, empty and malformed catalogs. | Refuse at the earliest relevant boundary. Missing or empty state stays untouched. No browser, alternate account, registration, sign-out, key fallback or inference. Assert R2 exit codes, scopes, per-step outcomes and recovery. Never replay an uncertain refresh. |
+| A06 · R2 | Authorize the full exercise against scripted successful responses. Separately inject wrong tool argument, corrupt JSON, missing callback text, quota after partial text, early completion before Stop and cancellation after text using deterministic synchronization. | Exact selected model, endpoint, bearer binding and tool continuation verified. Successful path has one catalog GET and five Responses POSTs. No extra attempts on any path. No false pass, no executed invalid tool, no continuation after failure. A Stop race returns inconclusive. Saved session remains usable unless the protocol invalidated it. |
+| A07 · R3/R4 | Through Chromium use the sign-in button, verify the isolated tab and no referrer, then deliver an accepted callback with a signed ID token missing its nonce. Retry without closing settings. Deliver a valid response. | Show `identity_invalid` and `nonce_invalid`, then **Sign in again** for one registration. No catalog on failure, no `unknown_profile`, one fresh transaction on the same issued client, catalog only after verified grant and zero inference before explicit Save and Send. No real provider contact. |
+| A08 · R3/R4 | In the same script, (1) abort the post-failure status reload and use **Retry status**, (2) hold a genuine reload response, switch source or reopen settings, then release it. | The original diagnostic survives the failed reload. A blind start is impossible while pending or failed. The status retry restores correct controls without starting auth. A late result cannot overwrite a newer draft, model or saved connection. Run the additional coverage below. |
+| A09 · R1–R4 | Place unique sentinels in synthetic secrets, provider messages, malformed fields and identifiers. Inspect success, failure and timeout outputs, captured logs, exception displays, serialized diagnostics and browser test failures. | No sentinel outside the intended private protocol or account-selection surface. No credentials in persistent session-mode files. No secret-bearing browser artifact. Verify app names and rejection of wrong-app state, including independently named downstream callers. |
+| A10 · R4 | Run the commands below. Keep the positive installed-extra smoke and add one invalid-token diagnostic there. Check CI policy and available run results. | Base and extra installs work. Docs match help. Browser install and execution run only on the selected PR and `devel` job. Prove exclusion on direct `main`, release push and manual publication runs, macOS and 3.10. Skips or missing browser fail the selected step. No live invocation, production mock flag, broadened permission, new runtime dependency or release path. |
+
+**A08 retained coverage.** Use existing or extended HTTP and auth tests for denial before registration, cancellation, expiry, previous valid account preservation, single worker, sign-out and stale Save. In the v3 synthetic browser walkthrough in `DEVEL.md`, verify source and account changes, sign-out while a status result is outstanding, previous model behavior, Save, Stop and secure restart. If a control is disabled during a conflicting operation, prove it stays disabled until safe. Observe that the current selection and saved connection survive stale updates and that denial leaves first sign-in possible. Record browser-only gaps if the walkthrough cannot run. Existing guards alone are insufficient evidence.
+
+### Commands for the implementation checkout
+
+Use an isolated checkout with `.[dev,chatgpt]` installed in `.venv`. Extend the suites below or include any additional files in the targeted command. Run the following on Linux 3.10 and 3.13. Compare PyJWT's supported floor and current supported version on the relevant R1 cases in isolated environments. Retain macOS base CI checks.
+
+```bash
+export MODELSPELL_REQUIRE_CHATGPT_EXTRA=1
+.venv/bin/python -m pytest -q -m 'not live' tests/test_chatgpt_preflight.py tests/test_chatgpt_auth.py tests/test_chatgpt_route.py tests/test_ui_chatgpt.py tests/test_release_workflow.py
+.venv/bin/python -m pytest -m 'not live'
+.venv/bin/python scripts/build_release.py --smoke --smoke-extra
+```
+
+For the browser increment on Ubuntu 3.13 only, after the core checks and with system prerequisites installed or provisioned by the runner, use the following commands. The requirements file and script are implementation deliverables.
+
+```bash
+.venv/bin/python -m pip install -r scripts/requirements-chatgpt-browser.txt
+.venv/bin/python -m playwright install --with-deps chromium
+.venv/bin/python scripts/check_chatgpt_browser.py
+```
+
+The builder exports committed source. A smoke run against older HEAD gives no evidence for uncommitted changes. Record the tested commit, wheel SHA-256 and dependency versions. Record any unavailable build, runner or remote evidence. These commands grant no permission to push, change a personal host's system packages or publish.
+
+### 🟨 Local live acceptance and owner involvement
+
+These commands require a future build and separate authorization for the specified operations. Consent is owner-operated, including login, MFA and reauthorization. An authentication-only run requests normal scopes and can create a remote grant and local metadata even when it fails to establish a session. Secure mode can persist credentials. Catalog access can rotate credentials. Inference can consume allowance. Never automate the consent screen or copy a session into CI.
+
+Use the matching checkout and install the same verified wheel with `[chatgpt]` in a clean, non-editable `.venv` on each host for formal qualification. Record and compare its digest before installing. In the activated environment set `wheel` to the absolute candidate path. Check the import outside the source path with isolated Python. Use a private Linux filesystem directory for each trial, distinct from UI and downstream state. Avoid shared terminals, shell tracing and transcripts. A successful `unset` or assignment can be silent. Expect the helper's first progress record immediately.
+
+```bash
+unset OPENAI_API_KEY OPENROUTER_API_KEY
+sha256sum "${wheel:?Set the absolute candidate path}"
+```
+
+After matching the recorded digest, install and confirm the path is under the intended environment. Keep local paths out of shared evidence.
+
+```bash
+python -m pip install "${wheel}[chatgpt]" &&
+python -I - <<'PY'
+from pathlib import Path
+import sys
+import modelspell
+assert Path(modelspell.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+print(modelspell.__version__)
+PY
+```
+
+**V01 · Isolate the WSL2 failure.** Follow R5. For the existing failed trial set `trial_dir` to the original private absolute session directory. If the ID was never displayed, this optional local inspection lists IDs via the public API without starting a sign-in. It refuses a missing directory or redirected display. Use it only with the intended initialized trial directory. Do not guess among multiple registrations.
+
+```bash
+python -I - "${trial_dir:?Set the original trial directory}" <<'PY'
+from pathlib import Path
+import sys
+from modelspell import ModelSpellError
+from modelspell.chatgpt import ChatGPTAccounts
+path = Path(sys.argv[1])
+if not sys.stdout.isatty() or not path.is_absolute() or not path.is_dir():
+    raise SystemExit("Use a private terminal and the original directory.")
+try:
+    with ChatGPTAccounts("modelSpell trial", state_dir=path, storage="session") as accounts:
+        for profile in accounts.list_profiles():
+            print(profile.id)
+except (ModelSpellError, OSError, ValueError):
+    raise SystemExit("Check the trial directory and installation.") from None
+PY
+```
+
+With the intended ID and authorization for one returning attempt, run the following in the same private shell. A sign-in presenting the wrong app or account is grounds to cancel.
+
+```bash
+read -r -p 'Local trial profile ID: ' profile_id &&
+python -u examples/chatgpt_plan.py --state-dir "${trial_dir:?}" --storage session --auth-only --profile-id "${profile_id:?}"
+```
+
+For the **initial issuance** path use the following alternative only with permission for a new registration. Do not automatically run both. A successful returning attempt cannot clear an initial-issuance failure. Keep the directory for any later retry.
+
+```bash
+trial_dir="$(mktemp -d)" &&
+python -u examples/chatgpt_plan.py --state-dir "$trial_dir" --storage session --auth-only
+```
+
+Expect separate verified identity and grant results or actionable refusal, zero catalog and zero inference. For time errors compare `date -u` on WSL2 with `[DateTime]::UtcNow` in Windows PowerShell. Keep the affected check open if unresolved. An intermediate build for V01 is diagnostic evidence only.
+
+**V02 · Establish and reuse secure authorization.** For formal qualification use native Linux, then Windows 11 with the Windows browser returning to WSL2. Use the same candidate and a fresh directory on each. With approval for sign-in and catalog access, run the second invocation as a separate process. Enter the private ID shown by the first. Once configured the last command alone is repeatable without interaction within the owner's permission.
+
+```bash
+unset OPENAI_API_KEY OPENROUTER_API_KEY
+trial_dir="$(mktemp -d)" &&
+python -u examples/chatgpt_plan.py --state-dir "$trial_dir" --storage secure --auth-only &&
+read -r -p 'Local trial profile ID: ' profile_id &&
+python -u examples/chatgpt_plan.py --state-dir "$trial_dir" --verify-saved --profile-id "${profile_id:?}"
+```
+
+Expect successful initial consent, identity and grant, then secure reuse, no second browser and a usable catalog with listed slugs. Report unavailable storage as blocked. Count renewal only with affirmative evidence of rotation. Otherwise record it as unobserved. Never manufacture live expiry.
+
+**V03 · Live model verification with separate inference permission.** Set `model` to the owner's exact listed slug. This single invocation includes the saved check. It needs no stdin. Omit it if inference is unauthorized.
+
+```bash
+python -u examples/chatgpt_plan.py --state-dir "${trial_dir:?}" --verify-saved --profile-id "${profile_id:?}" --model "${model:?}" --allow-inference
+```
+
+Preserve the component L01–L06 walkthrough in `DEVEL.md`, including Codex/GPT availability, sign-out, restart and returning sign-in. After the last planned run, use the public sign-out procedure in §3 for the trial profile when authorized. Then use `--auth-only --profile-id ID` for a separately authorized returning sign-in. Check that the same registration is used, and clean up again if requested. Do not rerun inference simply to reach cleanup. Make no claims about untested models or entitlement. Reuse valid evidence for unchanged payloads under repository rules.
+
+**V04 · Developer UI.** Keep the v3 synthetic browser walkthrough and real UI acceptance in `DEVEL.md` separate from CLI verification. From the matching checkout with separate private state, run `python -u -m ui --chatgpt-storage session` on WSL2. Open the newly issued local page. Verify mode, callback and outcome, then repeat with `--chatgpt-storage secure` when available and authorized. Verify Linux secure restart, explicit selection, Save, separately authorized Send, stream, Stop and cleanup. Record checkout-based UI evidence separately from installed-wheel evidence. A Linux runner cannot qualify WSL2.
+
+**V05 · Evidence.** For each host and storage mode record candidate commit and hash, Python, OS/WSL, browser and dependency versions, initial versus returning client, requested scope, step outcomes, fixed diagnostics, route and model if used, Stop and all cleanup results. Omit local paths, account, profile, host, client and session identifiers, URLs, secrets and provider bodies. A concise sanitized summary suffices. No new certification report. Keep failed, blocked, inconclusive and unrun checks distinct. Never label the incident fixed until the affected path passes.
+
+## 🟦 5. Delivery and handoff
+
+**Deliverables for the later implementation**
+
+- Update `modelspell/_plan.py`, `modelspell/chatgpt.py`, `examples/chatgpt_plan.py`, `ui/server.py` and `ui/index.html` within §§2–3. Keep exports, optional dependency bounds and credential schema. Add a focused ChatGPT contract amendment referenced by `docs/modelspell_v1_spec_v9.md`. Cover public error handling and the narrow exception changes in `README.md`, decisions in `docs/modelspell_design_history.md` and the user-visible package change in one NEWS bullet of at most 20 words under the appropriate unreleased version. Preserve released sections.
+- Update `DEVEL.md` with setup, first output, modes, permissions, recovery, naming, private terminal fallback, CI condition and exact commands, explicit sign-out without inference and WSL2 status. Update `docs/dependency_integration.md` with public diagnostic handling, unknown-value fallback and the existing UI reference. Verify its examples. Update `tests/fixtures/README.md` to distinguish the reported partial attempt from formal qualification.
+- Deliver targeted tests, installed-wheel coverage in `scripts/smoke_installed_chatgpt.py`, the browser script and pin, the conditional workflow step, policy regressions and concise acceptance evidence. No obsolete file removal. Exclude agentWiz or agentSpell implementation, other providers, hosted or device login, renewal scheduling, new account UI, credential migration, Windows keychain integration and service administration.
+
+**Execution and release.** After approval of this exact revision, implement on an isolated checkout based on `devel`, self-check the actual diff and arrange an independent risky implementation audit. Follow R5 for timing and §4 for host-specific permission. Follow repository rules for `devel`, retain 0.4.2 only while unpublished and use a new version for changed shipped files after publication. A merge to `main` can publish automatically. A confirmed ModelSpell failure blocks release until fixed and retested. Label unavailable host or provider coverage and withhold the affected qualification. Preserve the existing offline/live release policy, reuse valid evidence for unchanged payloads and compare candidate and published hashes before claiming identity. No downstream certification or live CI gate.
+
+This document authorizes no implementation, live activity, spending, system changes, implementation commits, merges, tagging or publication.
