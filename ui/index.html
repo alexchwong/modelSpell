@@ -255,7 +255,7 @@ const CHATGPT_STATUS = {
   renewal_needed: "ChatGPT authorization will renew when needed.",
   renewal_uncertain: "The last renewal had an uncertain result. Sign in again.",
   reauthorization_required: "Sign in again to use this account.",
-  secure_storage_unavailable: "Start and unlock Linux Secret Service, or restart with --chatgpt-storage session.",
+  secure_storage_unavailable: "Check that Linux Secret Service is running and accessible.",
   incomplete_sign_out: "Local sign-out cleanup is incomplete. Retry sign-out."
 };
 const REFRESH_AUTH = new Set(["plan_permission_missing", "signed_out", "reauthorization_required",
@@ -309,6 +309,8 @@ function renderChatGPT(draft) {
   $("chatgpt-storage").textContent = state.chatgpt_storage === "session"
     ? "Session · credentials cleared on exit. Private registration metadata, including the issued client and verified account details, may remain. Exit does not revoke remote consent."
     : "Secure · Linux Secret Service";
+  if (account?.credential_state === "secure_storage_unavailable" && !waiting && !signingOut)
+    status = chatGPTNotice(status, account.credential_state);
   $("chatgpt-status").textContent = draft.notice || status;
   $("chatgpt-retry-status").classList.toggle("hidden", reconcile !== "failed");
   $("chatgpt-profile-row").classList.toggle("hidden", !canChooseAccount);

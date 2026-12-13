@@ -13,11 +13,11 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import math
 import os
 import re
 import secrets
 import stat
+import sys
 import threading
 import time
 import urllib.parse
@@ -31,7 +31,7 @@ from typing import Any, Iterator
 from . import _http, _plan
 from ._cancel import CancelHandle, _Stop, _Watch, _call_until
 from ._plan import ISSUER, USAGE_SETTINGS_URL, ChatGPTAuthError, ChatGPTProfile, ChatGPTRequestError
-from .errors import Cancelled, ConfigError, ModelSpellError, ResponseFormatError
+from .errors import Cancelled, ConfigError, ConnectError, ModelSpellError, RequestTimeout, ResponseFormatError
 
 __all__ = ["ChatGPTAccounts", "ChatGPTProfile", "ChatGPTStatus", "SignInAttempt", "SignOutResult",
            "ChatGPTAuthError", "ChatGPTRequestError", "CREDENTIAL_STATES", "USAGE_SETTINGS_URL"]
@@ -137,6 +137,14 @@ def _matches_ascii(value: Any, expected: str) -> bool:
     return isinstance(value, str) and value.isascii() and hmac.compare_digest(value, expected)
 
 
+class _ExchangeConnectError(ChatGPTAuthError, ConnectError):
+    """An exchange failure with a known connection cause."""
+
+
+class _ExchangeTimeout(ChatGPTAuthError, RequestTimeout):
+    """An exchange failure with a known timeout cause."""
+
+
 def _auth_error(message: str, reason: str, **kw: Any) -> ChatGPTAuthError:
     return ChatGPTAuthError(message, reason=reason, **kw)
 
@@ -219,18 +227,23 @@ def _same_origin(url: Any) -> bool:
 
 # --- token responses ------------------------------------------------------------------------------
 
+def _positive_time(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and 0 < value <= sys.float_info.max
+
+
 def _epoch(value: Any) -> float | None:
     """A provider time as Unix seconds, or None when absent or unusable."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value) and value > 0:
+    if _positive_time(value):
         return float(value)
     if isinstance(value, str) and value.strip():
         from datetime import datetime, timezone
         text = value.strip()
         try:
-            return float(text) if text.replace(".", "", 1).isdigit() else (
+            parsed = float(text) if text.replace(".", "", 1).isdigit() else (
                 datetime.fromisoformat(text.replace("Z", "+00:00")).astimezone(timezone.utc).timestamp())
-        except (ValueError, OverflowError):
+        except (ValueError, OverflowError, OSError):
             return None
+        return parsed if _positive_time(parsed) else None
     return None
 
 
@@ -254,7 +267,7 @@ def _tokens(doc: Any, *, require_id: bool, now: float) -> _Tokens:
         raise ValueError("token response is not a bearer token")
     expires_in = doc.get("expires_in")
     if not (isinstance(expires_in, (int, float)) and not isinstance(expires_in, bool)
-            and math.isfinite(expires_in) and 0 < expires_in <= 10 ** 8):
+            and 0 < expires_in <= 10 ** 8):
         raise ValueError("token response has no usable expires_in")
     refresh = doc.get("refresh_token")
     if refresh is not None and (not isinstance(refresh, str) or not refresh):
@@ -271,7 +284,11 @@ def _tokens(doc: Any, *, require_id: bool, now: float) -> _Tokens:
         scope = tuple(scope)
     elif scope is not None:
         raise ValueError("token response has an invalid scope")
-    return _Tokens(access, refresh, id_token, scope, now + float(expires_in), _epoch(doc.get("earliest_refresh_at")))
+    earliest = doc.get("earliest_refresh_at")
+    parsed_earliest = _epoch(earliest)
+    if earliest is not None and parsed_earliest is None:
+        raise ValueError("token response has an invalid earliest_refresh_at")
+    return _Tokens(access, refresh, id_token, scope, now + float(expires_in), parsed_earliest)
 
 
 # --- public value types -----------------------------------------------------------------------------
@@ -1323,6 +1340,10 @@ class ChatGPTAccounts:
                                   status=exc.status, code=exc.code) from None
             raise _auth_error(f"token exchange failed: {exc}", "token_exchange_failed", status=exc.status,
                               code=exc.code) from None
+        except (ConnectError, RequestTimeout) as exc:
+            error_type = _ExchangeTimeout if isinstance(exc, RequestTimeout) else _ExchangeConnectError
+            raise error_type("the sign-in service could not be reached during exchange",
+                             reason="token_exchange_failed") from None
         except ModelSpellError as exc:
             raise _auth_error(f"token exchange failed: {type(exc).__name__}", "token_exchange_failed") from None
         try:
@@ -1558,13 +1579,13 @@ def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
     if record.get("renewal_in_progress"):
         return "renewal_uncertain"
     expires = record.get("expires_at")
-    if (not isinstance(expires, (int, float)) or not math.isfinite(expires)
+    earliest = record.get("earliest_refresh_at")
+    if (not _positive_time(expires) or (earliest is not None and not _positive_time(earliest))
             or not isinstance(record.get("access_token"), str) or not record["access_token"]):
         return "reauthorization_required"
     scope = record.get("scope")
     if not isinstance(scope, list) or PLAN_SCOPE not in scope:
         return "identity_only" if now < expires else "reauthorization_required"
-    earliest = record.get("earliest_refresh_at")
     can_renew = (bool(record.get("refresh_token"))
                  and (earliest is None or now >= earliest))
     if can_renew and now >= expires - _REFRESH_MARGIN:

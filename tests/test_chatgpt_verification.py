@@ -177,7 +177,8 @@ def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monk
 
 @pytest.mark.parametrize("fault,expected,reason,budget", [
     ("none", 0, None, 5), ("tool", 1, "tool_invalid", 2),
-    ("json", 1, "tool_invalid", 3), ("stream", 1, "stream_invalid", 4),
+    ("json", 1, "tool_invalid", 3), ("duplicate_arg", 1, "tool_invalid", 2),
+    ("duplicate_answer", 1, "tool_invalid", 3), ("stream", 1, "stream_invalid", 4),
     ("race", 3, "completed_before_cancel", 5), ("quota", 1, "usage_limit", 4),
 ])
 def test_saved_opt_in_call_budget(trial, chatgpt_fake, fake_keyring, monkeypatch, fault, expected, reason, budget):
@@ -193,6 +194,10 @@ def test_saved_opt_in_call_budget(trial, chatgpt_fake, fake_keyring, monkeypatch
         text_events("not JSON" if fault == "json" else '{"item":"item-007","colour":"blue"}'),
         text_events("" if fault == "stream" else "Hello."), text_events("One two three."),
     ]
+    if fault == "duplicate_arg":
+        fake.responses[1] = call_events(arguments='{"item":"wrong","item":"item-007"}')
+    if fault == "duplicate_answer":
+        fake.responses[2] = text_events('{"item":"item-007","colour":"red","colour":"blue"}')
     if fault == "quota":
         fake.responses[3] = [*text_events()[:-1], {"type": "response.failed", "response": {
             "status": "failed", "error": {"code": "subscription_sharing_usage_limit_exceeded",
@@ -202,6 +207,9 @@ def test_saved_opt_in_call_budget(trial, chatgpt_fake, fake_keyring, monkeypatch
         monkeypatch.setattr(example.CancelHandle, "cancel", lambda self: None)
     code, records, out = run("--verify-saved", "--profile-id", p.id, "--model", "gpt-test", "--allow-inference")
     assert (code, records[-1]["reason"]) == (expected, reason)
+    if fault in {"duplicate_arg", "duplicate_answer"}:
+        assert [records[-1]["steps"][step] for step in ("tools", "stream", "stop")] == [
+            "failed", "not_run", "not_run"]
     posts = [r for r in fake.requests if r["path"] == "/v1/responses"]
     assert len(posts) == budget and all(r["json"]["model"] == "gpt-test" for r in posts)
     assert [r["path"] for r in fake.requests].count("/v1/models") == 1
@@ -262,3 +270,89 @@ def test_saved_refuses_catalog_problems(trial, chatgpt_fake, fake_keyring, catal
     assert (code, rows[-1]["reason"]) == expected
     assert rows[-1]["steps"][step] == ("failed" if code == 1 else "blocked")
     assert [r["path"] for r in chatgpt_fake.requests if r["path"].startswith("/v1/")] == ["/v1/models"]
+
+
+@pytest.mark.parametrize("mode", ["saved", "legacy"])
+@pytest.mark.parametrize("slug_kind", ["bearer", "url", "whitespace"])
+def test_catalog_rejects_unsafe_slugs(trial, chatgpt_fake, fake_keyring, mode, slug_kind):
+    from chatgpt_fake import sign_in
+    from modelspell.chatgpt import ChatGPTAccounts
+
+    _, path, run = trial
+    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+    bearer, = chatgpt_fake.access
+    slug = {"bearer": bearer, "url": "https://example.invalid/private-sentinel", "whitespace": "  "}[slug_kind]
+    chatgpt_fake.catalog["models"][0]["slug"] = slug
+    args = ("--verify-saved", "--model", "gpt-test", "--allow-inference") if mode == "saved" else ("--model", "gpt-test")
+    code, rows, output = run("--profile-id", profile.id, *args)
+    assert code == 1 and rows[-1]["reason"] == "operation_failed"
+    assert bearer not in output and "private-sentinel" not in output
+    assert [r["path"] for r in chatgpt_fake.requests if r["path"].startswith("/v1/")] == ["/v1/models"]
+
+
+@pytest.mark.parametrize("exchange", ["transport", "timeout", "refusal", "expiry", "earliest"])
+def test_auth_only_exchange_failure_summary(trial, chatgpt_fake, monkeypatch, exchange):
+    from modelspell import ConnectError, RequestTimeout, _plan
+    from modelspell.chatgpt import SignInAttempt, TOKEN_URL
+
+    _, _, run = trial
+    fake = chatgpt_fake
+
+    def browser(attempt):
+        assert fake.browser(attempt)[0][0] == 200
+        if exchange == "refusal":
+            fake.codes.clear()
+        return True
+
+    def resolve(url):
+        if url == TOKEN_URL and exchange in {"transport", "timeout"}:
+            error_type = ConnectError if exchange == "transport" else RequestTimeout
+            raise error_type("private-sentinel")
+        return fake.resolve(url)
+
+    if exchange == "expiry":
+        fake.token_extra["expires_in"] = 10**400
+    if exchange == "earliest":
+        fake.token_extra["earliest_refresh_at"] = 10**400
+    monkeypatch.setattr(SignInAttempt, "open_browser", browser)
+    monkeypatch.setattr(_plan, "_resolve_url", resolve)
+    code, rows, output = run("--auth-only", "--storage", "session")
+    expected = {"transport": (3, "token_exchange_failed"), "timeout": (3, "token_exchange_failed"),
+                "refusal": (1, "invalid_grant"),
+                "expiry": (1, "token_response_invalid"), "earliest": (1, "token_response_invalid")}
+    assert (code, rows[-1]["reason"]) == expected[exchange]
+    assert rows[-1]["step"] == "summary" and "private-sentinel" not in output
+    assert rows[-1]["steps"]["catalog"] == "not_run"
+    assert not any(r["path"].startswith("/v1/") for r in fake.requests)
+
+
+@pytest.mark.parametrize("fault", ["successor_expiry", "successor_earliest", "record_earliest", "record_expiry"])
+def test_saved_rejects_bad_times_without_dispatch(trial, chatgpt_fake, fake_keyring, fault):
+    from chatgpt_fake import sign_in
+    from modelspell.chatgpt import ChatGPTAccounts
+
+    _, path, run = trial
+    fake = chatgpt_fake
+    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+        profile = sign_in(fake, accounts)
+    (key, stored), = fake_keyring.records().items()
+    stored["expires_at"] = time.time() - 20
+    if fault == "record_earliest":
+        stored["earliest_refresh_at"] = "private-sentinel"
+    if fault == "record_expiry":
+        stored["expires_at"] = 10**400
+    if fault == "successor_expiry":
+        fake.token_extra["expires_in"] = 10**400
+    if fault == "successor_earliest":
+        fake.token_extra["earliest_refresh_at"] = "private-sentinel"
+    fake_keyring.data[key] = json.dumps(stored)
+
+    rotates = fault.startswith("successor")
+    for _ in range(2):
+        code, rows, output = run("--verify-saved", "--profile-id", profile.id)
+        assert code == 3 and rows[-1]["step"] == "summary"
+        assert rows[-1]["reason"] == ("renewal_uncertain" if rotates else "reauthorization_required")
+        assert "private-sentinel" not in output
+    assert fake.refresh_count == int(rotates)
+    assert not any(r["path"].startswith("/v1/") for r in fake.requests)

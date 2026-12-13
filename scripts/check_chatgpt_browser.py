@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import sys
 import threading
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
 from playwright.async_api import async_playwright, expect
@@ -14,7 +16,7 @@ from playwright.async_api import async_playwright, expect
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from chatgpt_fake import FakeOpenAI
+from chatgpt_fake import FakeKeyring, FakeOpenAI, install_keyring, sign_in
 from ui.server import UIServer
 
 
@@ -162,6 +164,52 @@ async def check(browser, scenario):
             fake.close()
 
 
+async def check_saved_storage_failure(browser, override):
+    with TemporaryDirectory() as state:
+        fake = FakeOpenAI()
+        fake.install()
+        keyring = FakeKeyring()
+        install_keyring(None, keyring)
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": state}):
+            server = UIServer(chatgpt_dir=state if override else None)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        context = None
+        try:
+            await asyncio.to_thread(sign_in, fake, server.chatgpt.account_manager())
+            keyring.fail_get = True
+            context = await browser.new_context(service_workers="block")
+            origin = urlsplit(server.url).netloc
+            unexpected = []
+
+            async def block(route):
+                unexpected.append(True)
+                await route.abort()
+
+            await context.route(lambda url: (urlsplit(url).scheme, urlsplit(url).netloc) != ("http", origin), block)
+            page = await context.new_page()
+            page.set_default_timeout(6000)
+            await page.goto(server.url)
+            await page.locator("#open-settings").click()
+            await page.locator("#kind").select_option("chatgpt_plan")
+            await expect(page.locator("#chatgpt-storage")).to_contain_text("Secure · Linux Secret Service")
+            status = page.locator("#chatgpt-status")
+            command = "python -u -m ui --chatgpt-storage session"
+            if override:
+                command += " --chatgpt-state-dir PATH"
+            await expect(status).to_contain_text(command + ".")
+            assert state not in await status.text_content(), "private state directory displayed"
+            assert not any(req["path"].startswith("/v1/") for req in fake.requests), "unexpected plan dispatch"
+            assert not unexpected, "unexpected browser destination"
+        finally:
+            if context is not None:
+                await context.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+            fake.close()
+
+
 async def main(chromium):
     async with async_playwright() as driver:
         # The full Chromium browser exercises the popup navigation path used by the UI.
@@ -178,6 +226,9 @@ async def main(chromium):
                     detail = str(exc) if isinstance(exc, AssertionError) and str(exc).startswith("popup interception ·") else type(exc).__name__
                     raise SystemExit(f"FAIL ChatGPT browser {scenario} ({detail})") from None
                 print(f"PASS ChatGPT browser {scenario}", flush=True)
+            for override in (False, True):
+                await check_saved_storage_failure(browser, override)
+            print("PASS ChatGPT browser saved storage recovery", flush=True)
         finally:
             await browser.close()
 

@@ -13,4 +13,10 @@ A missing or invalid nonce uses `nonce_invalid`. A rejected future issued-at or 
 
 Reject malformed callback state without consuming the valid pending transaction. Reject malformed non-ASCII nonces before comparison. Preserve the existing identity, origin and time checks. During renewal, an unusable successor after possible refresh consumption, including failed OIDC metadata retrieval during validation, raises the existing `renewal_uncertain` auth reason. Retain the marker and require reauthorization. A proven pre-send failure continues to use the existing temporary recovery path.
 
+An exchange connection or timeout failure retains `reason="token_exchange_failed"` and is
+also catchable as `ConnectError` or `RequestTimeout`, respectively. The CLI reports it as blocked.
+The catalog skips model IDs that contain the current bearer token or do not use ASCII letters,
+digits, dots, underscores and hyphens in segments beginning with a letter or digit. Slash and
+colon can separate segments.
+
 See [the operator walkthrough](../DEVEL.md#chatgpt-plan-live-acceptance-042-l01l06) and [the downstream guide](dependency_integration.md) for CLI and UI behavior.

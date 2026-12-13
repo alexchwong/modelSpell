@@ -503,8 +503,8 @@ or a fake one:
 
 Run `python -m pytest tests/test_ui.py tests/test_ui_chatgpt.py` with `.[dev,chatgpt]`. The ChatGPT tests use the synthetic OpenAI and Secret Service fixtures, verify local authorization and cancellation, and cover registration reuse, storage, discovery, streamed dispatch, and the sign-out/Save race.
 
-On Ubuntu Python 3.13 run the headless retry and stale-status checks with the dedicated test-only
-pin. Dependency installation may require system package privileges. The browser uses generated
+On Ubuntu Python 3.13 run the headless retry, stale-status and saved-storage recovery checks
+with the dedicated test-only pin. Dependency installation may require system package privileges. The browser uses generated
 identities, matches the synthetic popup navigation, and drives the actual loopback callback.
 See the distinct [CLI walkthrough](#chatgpt-plan-live-acceptance-042-l01l06) for the reported WSL2
 failure. Real acceptance is pending. Check the effective mode printed at startup and in settings

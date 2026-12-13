@@ -1,6 +1,7 @@
 """Model and provider discovery (spec §10)."""
 from __future__ import annotations
 
+import re
 import urllib.parse
 from typing import Any
 
@@ -51,6 +52,9 @@ def _call(endpoint: Endpoint, url: str, timeout: float, route: str | None = None
     return _http.Call(url=url, key=endpoint._resolve_key(), timeout=timeout, route=route)
 
 
+_PLAN_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:[/:][A-Za-z0-9][A-Za-z0-9._-]*)*")
+
+
 def _plan_models(endpoint: Endpoint, timeout: float) -> list[ModelInfo]:
     """0.4.2 §6.1: the selected account's catalog, in service order. Requires plan permission."""
     _check_timeout(timeout)
@@ -64,17 +68,19 @@ def _plan_models(endpoint: Endpoint, timeout: float) -> list[ModelInfo]:
     seen: set[str] = set()
     valid = 0
     for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("slug"), str) or not row["slug"] \
-                or not isinstance(row.get("visibility"), str):
+        if not isinstance(row, dict) or not isinstance(row.get("visibility"), str):
+            continue
+        slug = row.get("slug")
+        if not isinstance(slug, str) or not _PLAN_SLUG.fullmatch(slug) or (token and token in slug):
             continue
         name = _str(row.get("display_name"))
         if row["visibility"] == "list" and not name:
             continue
         valid += 1
-        if row["visibility"] != "list" or row["slug"] in seen:
+        if row["visibility"] != "list" or slug in seen:
             continue
-        seen.add(row["slug"])
-        out.append(_model(row["slug"], row, name=name))
+        seen.add(slug)
+        out.append(_model(slug, row, name=name))
     if rows and not valid:
         raise call.error(ResponseFormatError, "unexpected ChatGPT model catalog: no valid model rows", status=200)
     return out  # service order; no sorting, prices or capability guesses

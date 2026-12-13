@@ -45,10 +45,12 @@ def test_catalog_parsing_keeps_service_order(chatgpt_fake, ep, fake_keyring, pla
         {"slug": "zeta", "display_name": "Zeta", "visibility": "list"},
         {"slug": "hidden", "display_name": "Hidden", "visibility": "hide"},
         {"slug": "alpha", "display_name": "Alpha", "visibility": "list", "context_window": 1000},
+        {"slug": "family/gpt-5.2:fast", "display_name": "GPT Fast", "visibility": "list"},
         {"slug": "zeta", "display_name": "Zeta again", "visibility": "list"},
         {"slug": "", "visibility": "list"}, {"display_name": "no slug"}, "junk", {"slug": "noname", "visibility": "list"}]}
     models = list_models(ep)
-    assert [(m.id, m.name) for m in models] == [("zeta", "Zeta"), ("alpha", "Alpha")]
+    assert [(m.id, m.name) for m in models] == [
+        ("zeta", "Zeta"), ("alpha", "Alpha"), ("family/gpt-5.2:fast", "GPT Fast")]
     assert all(m.context_length is None and m.supports_tools is None and m.pricing is None for m in models)
     (request,) = [r for r in chatgpt_fake.requests if r["path"] == "/v1/models"]
     assert request["headers"]["authorization"] == f"Bearer {token_of(fake_keyring, plan_profile)}"

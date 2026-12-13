@@ -70,6 +70,15 @@ def finish_sign_in(attempt):
             attempt.cancel()
 
 
+def _unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
 def tool_round_trip(endpoint: Endpoint, model: str) -> dict:
     requested_item = "item-007"
     history = [Message("system", 'Answer only with JSON of the form {"item": str, "colour": str}.'),
@@ -81,7 +90,7 @@ def tool_round_trip(endpoint: Endpoint, model: str) -> dict:
         return {"tool": "invalid_call", "calls": len(turn.tool_calls)}
     (call,) = turn.tool_calls
     try:
-        arguments = json.loads(call.arguments_json)
+        arguments = json.loads(call.arguments_json, object_pairs_hook=_unique_object)
     except ValueError:
         arguments = None
     if call.name != READ_EVIDENCE.name or arguments != {"item": requested_item}:
@@ -90,7 +99,7 @@ def tool_round_trip(endpoint: Endpoint, model: str) -> dict:
     output = ToolOutput(call.id, json.dumps(evidence))
     final = complete_with_tools(endpoint, model, [*history, turn, output], tools=[READ_EVIDENCE])
     try:
-        answer = json.loads(final.result.text)
+        answer = json.loads(final.result.text, object_pairs_hook=_unique_object)
     except ValueError:
         answer = None
     return {"tool": "called", "calls": 1, "second_turn_clean": final.clean and not final.tool_calls,
@@ -180,7 +189,8 @@ def safe_error(exc):
         details = {"identity_invalid": IDENTITY_DETAILS, "secure_storage_unavailable": STORAGE_DETAILS}
         diagnostic = getattr(exc, "diagnostic", None)
         diagnostic = diagnostic if isinstance(diagnostic, str) and diagnostic in details.get(reason, {}) else None
-        return ("blocked" if reason in BLOCKED else "failed"), reason, diagnostic
+        transport = isinstance(exc, (ConnectError, RequestTimeout))
+        return ("blocked" if reason in BLOCKED or transport else "failed"), reason, diagnostic
     if isinstance(exc, (Cancelled, KeyboardInterrupt, EOFError)):
         return "blocked", "cancelled", None
     if isinstance(exc, (ConnectError, RequestTimeout)):
@@ -290,7 +300,8 @@ def verify(args, mode, state_dir):
         if getattr(exc, "partial", None) is not None and not isinstance(exc, Cancelled):
             outcome = "failed"
         steps[active] = outcome
-        record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(reason, diagnostic))
+        action_reason = "transport_unavailable" if isinstance(exc, (ConnectError, RequestTimeout)) else reason
+        record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(action_reason, diagnostic))
     record("summary", mode=mode, storage=args.storage, requested=scope, outcome=outcome,
            reason=reason, diagnostic=diagnostic, steps=steps)
     return {"passed": 0, "failed": 1, "blocked": 3, "inconclusive": 3}[outcome]
