@@ -1,0 +1,264 @@
+"""Offline exercise of the trial CLI, with recorded destinations and synthetic credentials."""
+import importlib.util
+import json
+import os
+import selectors
+import subprocess
+import sys
+import time
+import webbrowser
+from pathlib import Path
+
+import pytest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+HELPER = ROOT / "examples/chatgpt_plan.py"
+
+
+@pytest.fixture
+def trial(monkeypatch, tmp_path, capsys):
+    spec = importlib.util.spec_from_file_location("chatgpt_plan_example", HELPER)
+    example = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(example)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    monkeypatch.setattr(webbrowser, "open", lambda _: pytest.fail("unexpected browser"))
+    state = tmp_path / "trial"
+
+    def run(*args):
+        monkeypatch.setattr(sys, "argv", [str(HELPER), "--state-dir", str(state), *args])
+        code = example.main()
+        out = capsys.readouterr()
+        records = [json.loads(line) for line in out.out.splitlines() if line.startswith("{")]
+        return code, records, out.out + out.err
+
+    return example, state, run
+
+
+@pytest.mark.parametrize("args", [
+    ["--auth-only", "--verify-saved"], ["--auth-only", "--model", "private-sentinel"],
+    ["--auth-only", "--sign-out"], ["--allow-inference"], ["--verify-saved"],
+    ["--verify-saved", "--profile-id", "x", "--storage", "session"],
+    ["--verify-saved", "--profile-id", "x", "--model", "x"],
+    ["--verify-saved", "--profile-id", "x", "--allow-inference"],
+    ["--verify-saved", "--profile-id", "x", "--allow-inf", "--model", "x"],
+    ["--verify-saved", "--profile-id", "x", "--profile-id", "private-sentinel"],
+    ["--verify-saved", "--profile-id", "x", "--sign-out"],
+])
+def test_refuses_bad_modes_before_side_effects(trial, args, capsys):
+    _, path, run = trial
+    with pytest.raises(SystemExit) as info:
+        run(*args)
+    assert info.value.code == 2 and not path.exists()
+    assert "private-sentinel" not in capsys.readouterr().err
+
+
+def test_saved_absent_and_unsafe_environment(trial, monkeypatch):
+    _, path, run = trial
+    args = ("--verify-saved", "--profile-id", "unknown")
+    code, records, _ = run(*args)
+    assert code == 3 and records[-1]["reason"] == "state_directory_missing" and not path.exists()
+    path.mkdir()
+    assert run(*args)[0] == 3 and not list(path.iterdir())
+    monkeypatch.setenv("OPENAI_API_KEY", "private-sentinel")
+    code, _, out = run(*args)
+    assert code == 2 and "private-sentinel" not in out and not list(path.iterdir())
+
+
+def test_auth_only_browser_refusal_cancels(trial, chatgpt_fake, monkeypatch):
+    _, _, run = trial
+    monkeypatch.setattr(webbrowser, "open", lambda _: False)
+    code, records, out = run("--auth-only", "--storage", "session")
+    assert code == 3 and records[-1]["reason"] == "browser_unavailable"
+    assert "https://" not in out and not chatgpt_fake.requests
+
+
+_CHILD = r"""
+import builtins, runpy, sys, webbrowser
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import chatgpt_fake as F
+from modelspell import _plan
+from urllib.parse import urlsplit
+helper, base, store, handoff, *options = sys.argv[2:]
+def resolve(url):
+    parts = urlsplit(url)
+    if parts.hostname not in ('auth.openai.com', 'api.openai.com'):
+        raise AssertionError("unexpected destination")
+    return base + parts.path
+def synthetic_browser(url):
+    if handoff == '-':
+        raise SystemExit("unexpected browser")
+    destination = Path(handoff)
+    temp = destination.with_suffix('.tmp')
+    temp.write_text(url)
+    temp.replace(destination)
+    return True
+_plan._resolve_url = resolve
+F.install_keyring(None, F.FakeKeyring(store))
+webbrowser.open = synthetic_browser
+def unexpected_input(*args):
+    raise SystemExit("unexpected input")
+builtins.input = unexpected_input
+sys.argv = [helper, *options]
+runpy.run_path(helper, run_name='__main__')
+"""
+
+
+def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monkeypatch):
+    from chatgpt_fake import FakeKeyring, install_keyring
+    from modelspell.chatgpt import ChatGPTAccounts
+    from types import SimpleNamespace
+
+    state, store = tmp_path / "trial", tmp_path / "keyring"
+    fake = chatgpt_fake
+    install_keyring(monkeypatch, FakeKeyring(str(store)))
+    env = {k: v for k, v in os.environ.items()
+           if "proxy" not in k.lower() and k not in ("OPENAI_API_KEY", "OPENROUTER_API_KEY", "PYTHONUNBUFFERED")}
+
+    def child(*args, handoff=None, callback=None):
+        cmd = [sys.executable, "-c", _CHILD, str(ROOT / "tests"), str(HELPER), fake.base, str(store),
+               str(handoff) if handoff else "-", "--state-dir", str(state), *args]
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                assert selector.select(6), "no flushed progress"
+                first = json.loads(proc.stdout.readline())
+                assert first["step"] == "environment"
+                if handoff:
+                    deadline = time.monotonic() + 6
+                    while not handoff.exists() and proc.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    assert handoff.exists(), "browser never started"
+                    url = handoff.read_text()
+                    handoff.unlink()
+                    assert fake.browser(SimpleNamespace(authorization_url=url), **(callback or {}))[0][0] == 200
+            report, errors = proc.communicate(timeout=12)
+            assert not errors
+            assert "https://" not in report and "prof_" not in report and "example.test" not in report
+            return proc.returncode, [json.loads(line) for line in report.splitlines()]
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate()
+
+    fake.id_overrides = {"nonce": None}
+    code, records = child("--auth-only", handoff=tmp_path / "first")
+    assert code == 1 and records[-1]["diagnostic"] == "nonce_invalid"
+    with ChatGPTAccounts("modelSpell trial", state_dir=state) as accounts:
+        (p,) = accounts.list_profiles()
+        assert accounts.status(p).credential_state == "signed_out"
+    fake.id_overrides = {}
+    assert child("--auth-only")[1][-1]["reason"] == "select_profile"
+    assert child("--auth-only", "--profile-id", p.id, handoff=tmp_path / "again")[0] == 0
+    assert child("--auth-only", "--profile-id", p.id)[1][-1]["reason"] == "already_signed_in"
+    exchanges = [entry["form"] for entry in fake.requests if entry["path"] == "/api/accounts/oauth/token"]
+    assert len(exchanges) == 2 and exchanges[0]["client_id"] == exchanges[1]["client_id"]
+    assert not any(entry["path"].startswith("/v1/") for entry in fake.requests)
+
+    code, records = child("--verify-saved", "--profile-id", p.id)
+    assert code == 0 and records[-1]["steps"]["plain"] == "not_run" and fake.refresh_count == 0
+    backend = FakeKeyring(str(store))
+    (key, record), = backend.records().items()
+    service, _, user = key.partition("|")
+    record["expires_at"] = time.time() + 60
+    record["earliest_refresh_at"] = time.time() + 30
+    backend.set_password(service, user, json.dumps(record))
+    assert child("--verify-saved", "--profile-id", p.id)[0] == 0 and fake.refresh_count == 0
+    record["expires_at"] = time.time() - 10
+    record["earliest_refresh_at"] = time.time() - 10
+    backend.set_password(service, user, json.dumps(record))
+    assert child("--verify-saved", "--profile-id", p.id)[0] == 0
+    assert child("--verify-saved", "--profile-id", p.id)[0] == 0 and fake.refresh_count == 1
+    assert [r["path"] for r in fake.requests if r["path"].startswith("/v1/")] == ["/v1/models"] * 4
+
+
+@pytest.mark.parametrize("fault,expected,reason,budget", [
+    ("none", 0, None, 5), ("tool", 1, "tool_invalid", 2),
+    ("json", 1, "tool_invalid", 3), ("stream", 1, "stream_invalid", 4),
+    ("race", 3, "completed_before_cancel", 5), ("quota", 1, "usage_limit", 4),
+])
+def test_saved_opt_in_call_budget(trial, chatgpt_fake, fake_keyring, monkeypatch, fault, expected, reason, budget):
+    from chatgpt_fake import call_events, sign_in, text_events
+    from modelspell.chatgpt import ChatGPTAccounts
+
+    example, path, run = trial
+    fake = chatgpt_fake
+    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+        p = sign_in(fake, accounts)
+    fake.responses = [
+        text_events(), call_events(arguments='{"item":"wrong"}' if fault == "tool" else '{"item":"item-007"}'),
+        text_events("not JSON" if fault == "json" else '{"item":"item-007","colour":"blue"}'),
+        text_events("" if fault == "stream" else "Hello."), text_events("One two three."),
+    ]
+    if fault == "quota":
+        fake.responses[3] = [*text_events()[:-1], {"type": "response.failed", "response": {
+            "status": "failed", "error": {"code": "subscription_sharing_usage_limit_exceeded",
+                                          "message": "private-sentinel"}}}]
+    if fault == "race":
+        # Preserve the request and its result while ensuring cancellation has lost the race.
+        monkeypatch.setattr(example.CancelHandle, "cancel", lambda self: None)
+    code, records, out = run("--verify-saved", "--profile-id", p.id, "--model", "gpt-test", "--allow-inference")
+    assert (code, records[-1]["reason"]) == (expected, reason)
+    posts = [r for r in fake.requests if r["path"] == "/v1/responses"]
+    assert len(posts) == budget and all(r["json"]["model"] == "gpt-test" for r in posts)
+    assert [r["path"] for r in fake.requests].count("/v1/models") == 1
+    assert p.id not in out and "private-sentinel" not in out
+
+
+@pytest.mark.parametrize("variant,expected", [
+    ("deny", "consent_denied"), ("identity-only", "plan_permission_missing"),
+    ("timeout", "sign_in_timeout"), ("cancel", "sign_in_cancelled"),
+])
+def test_auth_only_blocked_steps(trial, chatgpt_fake, monkeypatch, variant, expected):
+    from chatgpt_fake import IDENTITY_SCOPE
+    from modelspell.chatgpt import SignInAttempt
+
+    _, _, run = trial
+    wait = SignInAttempt.wait
+
+    def browser(attempt):
+        if variant == "cancel":
+            return True
+        if variant != "timeout":
+            assert chatgpt_fake.browser(attempt, approve=variant != "deny", scope=IDENTITY_SCOPE)[0][0] == 200
+        return True
+
+    def finish(attempt):
+        return wait(attempt, timeout=0.05)
+
+    monkeypatch.setattr(SignInAttempt, "open_browser", browser)
+    if variant == "timeout":
+        monkeypatch.setattr(SignInAttempt, "wait", finish)
+    elif variant == "cancel":
+        def cancelled(attempt):
+            from modelspell.chatgpt import ChatGPTAuthError
+            attempt.cancel()
+            raise ChatGPTAuthError(reason="sign_in_cancelled")
+        monkeypatch.setattr(SignInAttempt, "wait", cancelled)
+    code, rows, _ = run("--auth-only", "--storage", "session")
+    assert code == 3 and rows[-1]["reason"] == expected
+    assert rows[-1]["steps"]["catalog"] == "not_run"
+    assert rows[-1]["steps"]["identity"] == ("passed" if variant == "identity-only" else "blocked")
+    assert not any(r["path"].startswith("/v1/") for r in chatgpt_fake.requests)
+
+
+@pytest.mark.parametrize("catalog, expected, step", [
+    ({"models": []}, (3, "empty_catalog"), "catalog"),
+    ({"models": "invalid"}, (1, "operation_failed"), "catalog"),
+    ({"models": [{"slug": "other", "display_name": "Other", "visibility": "list"}]}, (3, "model_unlisted"), "plain"),
+])
+def test_saved_refuses_catalog_problems(trial, chatgpt_fake, fake_keyring, catalog, expected, step):
+    from chatgpt_fake import sign_in
+    from modelspell.chatgpt import ChatGPTAccounts
+
+    _, path, run = trial
+    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+    chatgpt_fake.catalog = catalog
+    code, rows, _ = run("--verify-saved", "--profile-id", profile.id, "--model", "gpt-test", "--allow-inference")
+    assert (code, rows[-1]["reason"]) == expected
+    assert rows[-1]["steps"][step] == ("failed" if code == 1 else "blocked")
+    assert [r["path"] for r in chatgpt_fake.requests if r["path"].startswith("/v1/")] == ["/v1/models"]

@@ -56,3 +56,24 @@ def test_ci_requires_chatgpt_extra_on_linux_and_keeps_base_checks():
             lines.append(line[10:])
         script = re.sub(r"\$\{\{.*?\}\}", "test-value", "\n".join(lines))
         subprocess.run(["bash", "-n"], input=script, text=True, check=True)
+
+
+def test_browser_step_only_runs_for_pr_and_devel():
+    from types import SimpleNamespace
+
+    workflow = (ROOT / ".github/workflows/tests.yml").read_text()
+    (step,) = [s for s in workflow.split("      - name: ") if "scripts/check_chatgpt_browser.py" in s]
+    condition, run = step.split("        run: |", 1)
+    expression = " ".join(condition.split("if: >-", 1)[1].split()).replace("&&", "and").replace("||", "or")
+    assert "requirements-chatgpt-browser.txt" in run and "playwright install --with-deps chromium" in run
+    assert "continue-on-error" not in step
+    for event, ref, eligible in [
+        ("pull_request", "refs/pull/1/merge", True), ("push", "refs/heads/devel", True),
+        ("push", "refs/heads/main", False), ("workflow_dispatch", "refs/heads/main", False),
+        ("workflow_call", "refs/heads/main", False), ("push", "refs/heads/docs/example", False),
+    ]:
+        for os, python in [("ubuntu-latest", "3.13"), ("ubuntu-latest", "3.10"),
+                           ("macos-15-intel", "3.10"), ("macos-15", "3.13")]:
+            context = {"matrix": SimpleNamespace(os=os, python=python),
+                       "github": SimpleNamespace(event_name=event, ref=ref)}
+            assert eval(expression, {"__builtins__": {}}, context) is (eligible and os == "ubuntu-latest" and python == "3.13")

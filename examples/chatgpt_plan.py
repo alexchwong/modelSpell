@@ -2,7 +2,8 @@
 
 Uses only modelSpell's public API (needs `modelSpell[chatgpt]`). It is the owner's live acceptance
 helper (DEVEL.md, 0.4.2 L01–L06), not an agent: modelSpell never executes the tool; this script does,
-for one read-only synthetic function. Inputs are synthetic. Prints no token or account identifier.
+for one read-only synthetic function. Inputs are synthetic. Local registration IDs and a manually
+requested fallback URL are displayed only in a private interactive terminal.
 
     python examples/chatgpt_plan.py --state-dir ~/.config/modelspell-trial [--storage session]
 """
@@ -13,11 +14,11 @@ import json
 import os
 import platform
 import sys
-import threading
+from pathlib import Path
 
 import modelspell
-from modelspell import (CancelHandle, Cancelled, Endpoint, Message, ToolDefinition, ToolOutput, complete,
-                        complete_with_tools, list_models)
+from modelspell import (CancelHandle, Cancelled, ConnectError, Endpoint, Message, ModelSpellError,
+                        RequestTimeout, ToolDefinition, ToolOutput, complete, complete_with_tools, list_models)
 from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError, ChatGPTRequestError, USAGE_SETTINGS_URL
 
 EVIDENCE = {"item-007": "blue", "item-008": "green"}  # synthetic, non-sensitive
@@ -27,7 +28,7 @@ READ_EVIDENCE = ToolDefinition("read_evidence", "Read the recorded colour of one
 
 
 def record(step: str, **fields) -> None:
-    print(json.dumps({"step": step, **fields}, sort_keys=True))
+    print(json.dumps({"step": step, **fields}, sort_keys=True), flush=True)
 
 
 def choose_profile(accounts: ChatGPTAccounts, profile_id: str | None):
@@ -43,11 +44,30 @@ def choose_profile(accounts: ChatGPTAccounts, profile_id: str | None):
         if profiles:
             raise ValueError("select an existing registration with --profile-id or use a fresh state directory")
         attempt = accounts.start_sign_in(label="Trial account")
-    if not attempt.open_browser():
-        print("Open this URL in your browser on this computer:\n" + attempt.authorization_url)
-    else:
-        print("Your browser has been opened for ChatGPT sign-in.")
-    return attempt.wait()
+    return finish_sign_in(attempt)
+
+
+def private_terminal():
+    return sys.stdin.isatty() and sys.stdout.isatty() and sys.stderr.isatty()
+
+
+def finish_sign_in(attempt):
+    record("sign_in", app=APP_NAME, phase="starting_browser")
+    try:
+        opened = attempt.open_browser()
+        record("sign_in", phase="browser_opened" if opened else "browser_unavailable")
+        if not opened:
+            if not private_terminal():
+                raise TrialOutcome("blocked", "browser_unavailable")
+            print("Show the private sign-in URL here? [y/N] ", end="", file=sys.stderr, flush=True)
+            if input().strip().lower() != "y":
+                raise TrialOutcome("blocked", "browser_unavailable")
+            print(attempt.authorization_url, file=sys.stderr, flush=True)
+        record("sign_in", phase="waiting")
+        return attempt.wait()
+    finally:
+        if attempt.state in ("pending", "received"):
+            attempt.cancel()
 
 
 def tool_round_trip(endpoint: Endpoint, model: str) -> dict:
@@ -83,7 +103,7 @@ def stop_exercise(endpoint: Endpoint, model: str) -> dict:
     def on_text(text: str) -> None:
         pieces.append(text)
         if len(pieces) == 1:
-            threading.Thread(target=handle.cancel).start()
+            handle.cancel()
 
     try:
         result = complete(endpoint, model, "Count slowly from one to two hundred, one number per line.",
@@ -93,28 +113,244 @@ def stop_exercise(endpoint: Endpoint, model: str) -> dict:
     return {"stop": "completed_before_cancel", "text_chars": len(result.text)}  # a race, not a cancellation pass
 
 
+APP_NAME = "modelSpell trial"
+STEPS = ("identity", "plan", "catalog", "plain", "tools", "stream", "stop")
+IDENTITY_DETAILS = {
+    "signing_keys_unavailable": "Check connectivity to the sign-in service.",
+    "signing_key_or_signature_rejected": "Report the signing check to the maintainer.",
+    "issuer_mismatch": "Report the issuer check to the maintainer.",
+    "audience_mismatch": "Report whether this was a new or returning registration.",
+    "authorized_party_mismatch": "Report the authorized-party check to the maintainer.",
+    "nonce_invalid": "Start a fresh sign-in on the same registration.",
+    "token_expired": "Compare UTC clocks before retrying.",
+    "token_not_yet_valid": "Compare UTC clocks before retrying.",
+    "token_invalid": "Report the validation failure to the maintainer.",
+}
+STORAGE_DETAILS = {
+    "storage_dependencies_missing": "Install modelSpell[chatgpt] in the active environment.",
+    "session_bus_unavailable": "Check the Linux user session and D-Bus.",
+    "secret_service_unavailable": "Check that Linux Secret Service is running.",
+    "collection_locked": "Unlock your Linux Secret Service collection.",
+    "storage_unavailable": "Check Linux Secret Service access.",
+}
+BLOCKED = frozenset({
+    "secure_storage_unavailable", "signed_out", "plan_permission_missing", "renewal_uncertain",
+    "renewal_persist_failed", "renewal_temporarily_unavailable", "reauthorization_required",
+    "incomplete_sign_out", "session_busy", "consent_denied", "sign_in_cancelled", "sign_in_expired",
+    "sign_in_timeout", "not_eligible", "temporarily_unavailable", "usage_limit", "rate_limited",
+})
+FAILURES = frozenset({
+    "identity_invalid", "identity_mismatch", "invalid_callback", "invalid_grant", "sign_in_finished",
+    "discovery_invalid", "token_exchange_failed", "token_response_invalid", "state_write_failed",
+    "unusable_record", "unauthorized", "authorization_context", "policy_restricted", "incomplete",
+    "interrupted", "invalid_user", "route_not_supported", "unsupported_capability", "model_unavailable",
+})
+ACTIONS = {
+    "secure_storage_unavailable": "Check secure storage or explicitly restart with --storage session for sign-in only.",
+    "state_directory_missing": "Use the original private state directory.",
+    "select_profile": "Pass the intended registration with --profile-id.",
+    "unknown_profile": "Choose an ID listed for this app and storage mode.",
+    "already_signed_in": "Use --verify-saved for an existing secure login.",
+    "plan_permission_missing": "Request explicit plan consent through the owning app.",
+    "incomplete_sign_out": "Finish sign-out before signing in again.",
+    "renewal_uncertain": "Sign in again on the selected registration.",
+    "renewal_persist_failed": "Check secure storage and sign in again.",
+    "reauthorization_required": "Sign in again on the selected registration.",
+    "signed_out": "Use --auth-only for the selected registration.",
+    "browser_unavailable": "Start an interactive private terminal and retry.",
+    "cancelled": "Start a fresh attempt when ready.",
+    "transport_unavailable": "Check connectivity and service availability.",
+    "dependencies_missing": "Install modelSpell[chatgpt] in the active environment.",
+    "configuration": "Check the private state directory and local setup.",
+    "empty_catalog": "No usable models are listed for this account.",
+    "model_unlisted": "Choose an exact listed slug.",
+}
+
+
+class TrialOutcome(Exception):
+    def __init__(self, outcome, reason):
+        self.outcome, self.reason = outcome, reason
+
+
+def safe_error(exc):
+    if isinstance(exc, TrialOutcome):
+        return exc.outcome, exc.reason, None
+    if isinstance(exc, (ChatGPTAuthError, ChatGPTRequestError)):
+        reason = exc.reason if isinstance(exc.reason, str) and exc.reason in BLOCKED | FAILURES else "operation_failed"
+        details = {"identity_invalid": IDENTITY_DETAILS, "secure_storage_unavailable": STORAGE_DETAILS}
+        diagnostic = getattr(exc, "diagnostic", None)
+        diagnostic = diagnostic if isinstance(diagnostic, str) and diagnostic in details.get(reason, {}) else None
+        return ("blocked" if reason in BLOCKED else "failed"), reason, diagnostic
+    if isinstance(exc, (Cancelled, KeyboardInterrupt, EOFError)):
+        return "blocked", "cancelled", None
+    if isinstance(exc, (ConnectError, RequestTimeout)):
+        return "blocked", "transport_unavailable", None
+    if isinstance(exc, modelspell.ConfigError):
+        reason = "dependencies_missing" if str(exc).startswith("ChatGPT sign-in needs the optional dependencies:") else "configuration"
+        return "blocked", reason, None
+    return "failed", "operation_failed", None
+
+
+def recovery_message(reason, diagnostic):
+    detail = (IDENTITY_DETAILS | STORAGE_DETAILS).get(diagnostic)
+    action = ACTIONS.get(reason, "" if detail else "Check this step and report the fixed reason if it persists.")
+    return " ".join(filter(None, (detail, action)))
+
+
+EXPECTED_ERRORS = (ModelSpellError, ValueError, OSError, EOFError, KeyboardInterrupt, TrialOutcome)
+
+
+def show_profiles(accounts):
+    if private_terminal():
+        try:
+            for profile in accounts.list_profiles():
+                print(f"profile id for --profile-id: {profile.id}", file=sys.stderr, flush=True)
+        except EXPECTED_ERRORS:
+            pass  # preserve the original result
+
+
+def auth_only(accounts, profile):
+    if profile is not None:
+        state = accounts.status(profile).credential_state
+        if state in ("ready", "renewal_needed"):
+            raise TrialOutcome("blocked", "already_signed_in")
+        if state not in ("signed_out", "reauthorization_required", "renewal_uncertain"):
+            raise TrialOutcome("blocked", "plan_permission_missing" if state == "identity_only" else state)
+    attempt = accounts.start_sign_in(profile=profile, label="Trial account" if profile is None else None)
+    return finish_sign_in(attempt)
+
+
+def verify(args, mode, state_dir):
+    exercise_inference = args.allow_inference
+    scope = (STEPS if exercise_inference else STEPS[:2] if args.auth_only else STEPS[:3])
+    steps = dict.fromkeys(STEPS, "not_run")
+    active = "identity"
+    outcome, reason, diagnostic = "passed", None, None
+    try:
+        if args.verify_saved and (not Path(state_dir).is_dir() or not any(Path(state_dir).iterdir())):
+            raise TrialOutcome("blocked", "state_directory_missing")
+        with ChatGPTAccounts(APP_NAME, state_dir=state_dir, storage=args.storage) as accounts:
+            profiles = accounts.list_profiles()
+            profile = next((p for p in profiles if p.id == args.profile_id), None)
+            if args.profile_id is not None and profile is None:
+                raise TrialOutcome("blocked", "unknown_profile")
+            if args.auth_only:
+                try:
+                    if profiles and profile is None:
+                        raise TrialOutcome("blocked", "select_profile")
+                    profile = auth_only(accounts, profile)
+                finally:
+                    show_profiles(accounts)
+            status = accounts.status(profile)
+            record("L01_status", signed_in=status.signed_in, plan_access_granted=status.plan_access_granted,
+                   credential_state=status.credential_state, storage=status.storage, local_status=args.verify_saved)
+            if not status.signed_in:
+                raise TrialOutcome("blocked", status.credential_state)
+            steps[active] = "passed"
+            active = "plan"
+            if not status.plan_access_granted:
+                raise TrialOutcome("blocked", "plan_permission_missing")
+            steps[active] = "passed"
+            if args.verify_saved:
+                active = "catalog"
+                endpoint = Endpoint(kind="chatgpt_plan", profile=profile)
+                available = [entry.id for entry in list_models(endpoint)]
+                record("L02_catalog", listed=available)
+                if not available:
+                    raise TrialOutcome("blocked", "empty_catalog")
+                steps[active] = "passed"
+                if exercise_inference:
+                    active = "plain"
+                    if args.model not in available:
+                        raise TrialOutcome("blocked", "model_unlisted")
+                    result = complete(endpoint, args.model, "Reply with a short greeting.")
+                    if result.finish_reason != "stop" or result.truncated or not result.text.strip():
+                        raise TrialOutcome("failed", "plain_invalid")
+                    steps[active] = "passed"
+                    active = "tools"
+                    tool = tool_round_trip(endpoint, args.model)
+                    if not (tool.get("json_ok") and tool.get("second_turn_clean")):
+                        raise TrialOutcome("failed", "tool_invalid")
+                    steps[active] = "passed"
+                    active = "stream"
+                    fragments = []
+                    stream = complete(endpoint, args.model, "Say hello in five words.", on_text=fragments.append)
+                    if stream.finish_reason != "stop" or stream.truncated or not any(s.strip() for s in fragments):
+                        raise TrialOutcome("failed", "stream_invalid")
+                    steps[active] = "passed"
+                    active = "stop"
+                    stopped = stop_exercise(endpoint, args.model)
+                    if stopped["stop"] == "completed_before_cancel":
+                        raise TrialOutcome("inconclusive", "completed_before_cancel")
+                    if not stopped.get("sent") or not stopped.get("partial_chars"):
+                        raise TrialOutcome("failed", "stop_without_text")
+                    steps[active] = "passed"
+    except EXPECTED_ERRORS as exc:
+        outcome, reason, diagnostic = safe_error(exc)
+        if getattr(exc, "partial", None) is not None and not isinstance(exc, Cancelled):
+            outcome = "failed"
+        steps[active] = outcome
+        record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(reason, diagnostic))
+    record("summary", mode=mode, storage=args.storage, requested=scope, outcome=outcome,
+           reason=reason, diagnostic=diagnostic, steps=steps)
+    return {"passed": 0, "failed": 1, "blocked": 3, "inconclusive": 3}[outcome]
+
+
+class TrialParser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error("invalid or conflicting options; see --help")
+
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error("repeat")
+        setattr(namespace, self.dest, values)
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--state-dir", required=True, help="a fresh private directory for this trial")
-    parser.add_argument("--storage", choices=("secure", "session"), default="secure")
-    parser.add_argument("--profile-id", help="reuse a listed registration (after a restart)")
-    parser.add_argument("--model", help="the selected slug from the account catalog")
-    parser.add_argument("--sign-out", action="store_true", help="sign out at the end")
+    parser = TrialParser(description=__doc__.splitlines()[0], allow_abbrev=False,
+                         epilog="Without a mode flag, selecting a model runs the full legacy inference exercise.")
+    parser.add_argument("--state-dir", required=True, action=Once, help="private trial directory")
+    parser.add_argument("--storage", choices=("secure", "session"), action=Once, help="credential storage (default: secure)")
+    parser.add_argument("--profile-id", action=Once, help="select the intended existing registration")
+    parser.add_argument("--model", action=Once, help="exact slug from the account catalog")
+    parser.add_argument("--sign-out", action="store_true", help="sign out at the end of the legacy exercise")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--auth-only", action="store_true", help="sign in without catalog or inference")
+    modes.add_argument("--verify-saved", action="store_true", help="check saved secure login without a browser")
+    parser.add_argument("--allow-inference", action="store_true", help="opt in to inference with --verify-saved and --model")
     args = parser.parse_args()
+    args.storage = args.storage or "secure"
+    if (args.auth_only and (args.model is not None or args.sign_out or args.allow_inference)
+            or args.allow_inference and not args.verify_saved
+            or args.verify_saved and (not args.profile_id or args.storage != "secure" or args.sign_out
+                                      or args.allow_inference != (args.model is not None) or args.model == "")):
+        parser.error("invalid mode options")
     for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY"):
         if os.environ.get(name):
             print(f"unset {name} first: this trial must not have an API-key billing path", file=sys.stderr)
             return 2
+    mode = "auth_only" if args.auth_only else "verify_saved" if args.verify_saved else "legacy"
     record("environment", modelspell=modelspell.__version__, python=platform.python_version(),
-           platform=platform.platform(), storage=args.storage)
+           platform=sys.platform, storage=args.storage, mode=mode,
+           action="sign_in" if args.auth_only else "catalog_and_inference" if args.allow_inference
+           else "catalog" if args.verify_saved else "interactive_exercise")
+    if mode != "legacy":
+        return verify(args, mode, os.path.abspath(os.path.expanduser(args.state_dir)))
+    return legacy(args)
+
+
+def legacy(args):
     state_dir = os.path.abspath(os.path.expanduser(args.state_dir))
     try:
-        with ChatGPTAccounts("modelSpell trial", state_dir=state_dir, storage=args.storage) as accounts:
+        with ChatGPTAccounts(APP_NAME, state_dir=state_dir, storage=args.storage) as accounts:
             profile = choose_profile(accounts, args.profile_id)
             status = accounts.status(profile)
             record("L01_status", signed_in=status.signed_in, plan_access_granted=status.plan_access_granted,
                    credential_state=status.credential_state, storage=status.storage)
-            print(f"profile id for --profile-id: {profile.id}")
+            if private_terminal():
+                print(f"profile id for --profile-id: {profile.id}", file=sys.stderr)
             if not status.plan_access_granted:
                 print("Signed in, but plan usage was not granted. Stopping.")
                 return 1
@@ -122,7 +358,7 @@ def main() -> int:
             models = list_models(endpoint)
             available = [entry.id for entry in models]
             model = args.model
-            record("L02_catalog", listed=available, selected=model)
+            record("L02_catalog", listed=available, selected=model if model in available else None)
             if model is None and available and sys.stdin.isatty():
                 model = input("Choose a listed model slug: ").strip()
             if model not in available:
@@ -144,11 +380,9 @@ def main() -> int:
                 if not outcome.remote_confirmed:
                     print(f"Remote revocation was not confirmed; you can disconnect the app at {USAGE_SETTINGS_URL}")
             return 0 if tool_evidence.get("json_ok") and tool_evidence.get("second_turn_clean") else 1
-    except ValueError as exc:
-        print(str(exc), file=sys.stderr)
-        return 1
-    except (ChatGPTAuthError, ChatGPTRequestError) as exc:
-        record("error", type=type(exc).__name__, reason=exc.reason, code=exc.code, status=exc.status)
+    except EXPECTED_ERRORS as exc:
+        _, reason, diagnostic = safe_error(exc)
+        record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(reason, diagnostic))
         return 1
 
 

@@ -270,21 +270,61 @@ then Windows 11 with WSL2. Pass the absolute wheel path with `[chatgpt]` appende
 argument to `python -m pip install`. Verify the hash on both hosts and record `python -m pip freeze`.
 Run the helper from the matching checkout with the wheel environment active, not an editable install.
 
-1. **L01 — Sign in and grant access.** From the repo root in an interactive terminal:
+### Trial CLI modes and output
+
+Run from the matching checkout with the intended `.venv` active. To use an editable checkout,
+install `python -m pip install -e '.[dev,chatgpt]'`. Verify `python -m pip show modelSpell` before
+testing. In the commands below, `unset` and the directory assignment typically print nothing.
+The helper flushes a JSON `environment` record immediately, reports browser launch and waiting,
+then reports identity and plan access separately. **modelSpell trial** is the app name on new
+CLI registrations. Approve in the browser, return to the CLI after callback receipt and inspect
+its result. The receipt page and consent email only establish their respective steps.
+
+| Mode | Permissions and outcome |
+| --- | --- |
+| `--auth-only` | Owner-operated login with secure or explicit session storage. No catalog or model call. |
+| `--verify-saved --profile-id ID` | Secure credentials only. Lists the catalog once, can renew when due, and never prompts or opens a browser. |
+| `--verify-saved --profile-id ID --model SLUG --allow-inference` | Adds up to five model calls using that exact listed slug. Authorize usage separately. |
+| Legacy invocation | Selecting a model runs the full inference exercise. `--sign-out` is available at the end. |
+
+The new modes end with a JSON `summary`. Exit 0 means all requested checks passed, 1 means a
+check failed, 2 means invalid usage or an unsafe environment, and 3 means blocked or inconclusive.
+Keep unrelated API-key variables unset. Use full flag names. Profile IDs appear only in a private
+interactive terminal. Keep them and any fallback authorization URL out of shared evidence. If the
+browser launcher fails, the helper offers to show the URL only in a private terminal on explicit
+request. Copy it into a browser on the same machine. On WSL2, verify the Windows browser can
+return to the WSL2 loopback listener. Keep the listener local.
+
+1. **L01 — Sign in and grant access.** With authorization for a new registration, run:
 
    ```bash
    unset OPENAI_API_KEY OPENROUTER_API_KEY
    trial_dir="$(mktemp -d)"
-   python examples/chatgpt_plan.py --state-dir "$trial_dir"
+   python examples/chatgpt_plan.py --state-dir "$trial_dir" --auth-only
    ```
 
-   Approve the browser prompt and check `L01_status` for both `signed_in: true` and
-   `plan_access_granted: true`. If the browser doesn't open, open the printed authorization URL
-   locally; don't share it. On WSL2 the browser returns to the WSL2 loopback listener; don't bind
-   publicly or disable security. Keep the trial profile ID private for step 4. If Linux Secret
-   Service is unavailable, record secure mode as blocked; use `--storage session` with a fresh
-   trial directory for a separate smoke test. Session mode cannot verify restart persistence.
-2. **L02 — Select Codex and verify a plain turn.** At `Choose a listed model slug:`, paste an exact
+   Check `L01_status` for `signed_in: true` and `plan_access_granted: true`. If the attempt
+   failed after registration, select the printed local ID and retry with `--auth-only --profile-id ID`
+   in that app, directory and storage mode. Follow the fixed diagnostic. If secure storage is blocked,
+   install the extra in the active venv and check the Linux user bus, Secret Service and collection
+   lock as indicated. Record any unresolved prerequisite. For a separate session smoke test use
+   `--storage session` and separate private state. Session credentials clear on exit. Registration
+   metadata and remote consent may remain. Session mode cannot verify restart persistence.
+
+   Save the private ID from a successful secure sign-in and verify reuse in a separate process:
+
+   ```bash
+   read -r -p 'Local trial profile ID: ' profile_id
+   python examples/chatgpt_plan.py --state-dir "$trial_dir" --verify-saved --profile-id "$profile_id"
+   ```
+
+   For authorized L02–L04 in one invocation, set `model` to an exact returned slug, then add
+   `--model "$model" --allow-inference` to that command. Check the summary for each step. The
+   legacy commands below still support interactive selection and the original L02–L05 records.
+
+2. **L02 — Select Codex and verify a plain turn.** For the legacy exercise run
+   `python examples/chatgpt_plan.py --state-dir "$trial_dir" --profile-id "$profile_id"`.
+   At `Choose a listed model slug:`, paste an exact
    Codex ID from `L02_catalog` if present. You can also pass a known catalog ID with `--model`;
    the helper checks it against the current catalog before sending a prompt. No Codex ID means
    that part is blocked, not passed; choose another listed model to continue the other checks.
@@ -306,8 +346,24 @@ Run the helper from the matching checkout with the wheel environment active, not
    GPT model this time and check `L02_plain` again. If none is listed, record that model test as
    blocked and use an available model for the sign-out exercise. The helper reaches sign-out only
    after the inference exercises finish; do not infer cleanup if `L05_sign_out` is missing.
-   If an inference error prevents cleanup, use `ChatGPTAccounts.sign_out()` on the trial profile
-   directly (see the [sign-out notes](README.md#chatgpt-plan-optional)).
+   To clean up without inference, use the matching mode and run this in the same private shell
+   after authorizing sign-out for the selected secure registration:
+
+   ```bash
+   python -I - "${trial_dir:?}" "${profile_id:?}" <<'PY'
+   import sys
+   from modelspell.chatgpt import ChatGPTAccounts
+   with ChatGPTAccounts("modelSpell trial", state_dir=sys.argv[1], storage="secure") as accounts:
+       profile = next((p for p in accounts.list_profiles() if p.id == sys.argv[2]), None)
+       if profile is None:
+           raise SystemExit("The selected trial registration was not found.")
+       result = accounts.sign_out(profile)
+       print(result.local_cleared, result.restart_safe, result.remote_confirmed)
+   PY
+   ```
+
+   To check a returning sign-in afterward, use `--auth-only --profile-id "$profile_id"` with separate
+   authorization. See the [sign-out notes](README.md#chatgpt-plan-optional).
    Record `local_cleared`, `restart_safe` and `remote_confirmed` separately and follow the
    helper's revocation instructions if remote confirmation is missing. Record renewal as not run
    unless its timing allowed it. Never delete the owner's normal credentials.
@@ -446,6 +502,23 @@ or a fake one:
 ### ChatGPT UI acceptance
 
 Run `python -m pytest tests/test_ui.py tests/test_ui_chatgpt.py` with `.[dev,chatgpt]`. The ChatGPT tests use the synthetic OpenAI and Secret Service fixtures, verify local authorization and cancellation, and cover registration reuse, storage, discovery, streamed dispatch, and the sign-out/Save race.
+
+On Ubuntu Python 3.13 run the headless retry and stale-status checks with the dedicated test-only
+pin. Dependency installation may require system package privileges. The browser uses generated
+identities, matches the synthetic popup navigation, and drives the actual loopback callback.
+See the distinct [CLI walkthrough](#chatgpt-plan-live-acceptance-042-l01l06) for the reported WSL2
+failure. Real acceptance is pending. Check the effective mode printed at startup and in settings
+when launching with `--chatgpt-storage session` or the default secure storage.
+
+```bash
+.venv/bin/python -m pip install -r scripts/requirements-chatgpt-browser.txt
+.venv/bin/python -m playwright install --with-deps chromium
+.venv/bin/python scripts/check_chatgpt_browser.py
+```
+
+The same required step runs on the Ubuntu 3.13 PR and devel jobs. The release-called jobs
+skip browser setup and execution. The usual offline pytest and wheel smoke still run there.
+For local testing with a provisioned Chromium, pass `--chromium /absolute/path/to/chromium`.
 
 For a browser check, start the real `UIServer` and the `FakeOpenAI` and `FakeKeyring` from `tests/chatgpt_fake.py` in the same scratch Python process. Install the fakes before opening the page. Block `auth.openai.com` in the check browser and complete authorization locally with `fake.browser(ui.chatgpt.sign_in.attempt)`. Keep the local launch URL private.
 

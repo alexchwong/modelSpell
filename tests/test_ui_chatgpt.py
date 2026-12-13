@@ -379,3 +379,36 @@ def test_stop_chatgpt_stream(chat_ui, chatgpt_fake):
             assert all_events(response)[-1]["type"] == "cancelled"
     finally:
         release.set()
+
+
+def test_attempt_diagnostic_and_provisional_registration(chat_ui, chatgpt_fake):
+    chatgpt_fake.id_overrides = {"nonce": None}
+    attempt_id = uuid.uuid4().hex
+    assert navigate(chat_ui, attempt_id)[0] == 303
+    (code, _), _ = chatgpt_fake.browser(chat_ui.chatgpt.sign_in.attempt)
+    assert code == 200
+    failure = await_state(chat_ui, attempt_id, "failed")
+    assert (failure["reason"], failure["diagnostic"], failure["storage"]) == (
+        "identity_invalid", "nonce_invalid", "secure")
+    snapshot = request(chat_ui, "/api/chatgpt/status")
+    assert len(snapshot["profiles"]) == 1
+    assert snapshot["selected"]["credential_state"] == "signed_out"
+    assert not any(r["path"].startswith("/v1/") for r in chatgpt_fake.requests)
+
+
+def test_storage_detail_survives_manager_setup_failure(tmp_path, monkeypatch, chatgpt_fake):
+    from modelspell import chatgpt
+
+    def missing_bus():
+        raise chatgpt._StorageError(diagnostic="session_bus_unavailable")
+    monkeypatch.setattr(chatgpt, "_open_secret_service", missing_bus)
+    with running_ui(tmp_path / "ui") as ui:
+        startup = request(ui, "/api/state")
+        assert startup["chatgpt_storage"] == "secure" and startup["chatgpt_dir_overridden"]
+        assert ui.chatgpt.accounts is None
+        with pytest.raises(HTTPError) as info:
+            request(ui, "/api/chatgpt/status")
+        failure = json.load(info.value)
+        assert failure["storage"] == "secure"
+        assert failure["diagnostic"] == "session_bus_unavailable"
+        assert "D-Bus" in failure["error"]

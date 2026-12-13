@@ -303,3 +303,10 @@ Decisions recorded during implementation, within that spec:
   A divergent stream is a format error rather than a guess.
 - *Live evidence.* None in this environment: L01–L06 need the owner's authorized account and
   hosts. Offline coverage A01–A21 is synthetic.
+
+## ChatGPT login diagnostics and automated verification
+
+- Fixed optional diagnostics preserve the original reason and separate key retrieval, verification, token timing and secure-storage prerequisites. The categories guide recovery without exposing provider data.
+- Malformed nonce and state fail at the existing comparison boundary. A transport error during successor validation after possible refresh consumption reports uncertain renewal immediately, preserving the marker and blocking reuse.
+- Authentication-only and saved verification use the same public account manager. The former stops before model listing. The latter can renew when due, with model requests enabled only by an explicit slug and inference flag.
+- The UI refreshes registration status after a failed attempt and retains the diagnostic. Chromium checks the page behavior on pull requests and devel, where it adds coverage without tying publication to the browser download.

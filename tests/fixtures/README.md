@@ -28,7 +28,10 @@ keys, ID tokens, invented subjects (`user-1`, `user-a`), emails (`person@example
 (`oaiapp_synthetic…`), model slugs (`gpt-test`) and scripted SSE events shaped after OpenAI's
 documentation for the Sign in with ChatGPT open-source flow (retrieved 9–11 Dec 2026). Nothing was
 captured from a live account; no file under `fixtures/` was added. Live acceptance L01–L06 has not
-run: it needs the owner's authorized account on Linux and WSL2 and is recorded as not run.
+run against a qualifying candidate. The owner reported a partial WSL2 attempt on 0.4.2 that reached
+browser consent, then failed with `identity_invalid` in session mode. The CLI and UI also encountered
+secure-storage blockers. Catalog, inference and secure persistence were unobserved. Record Linux and
+WSL2 qualification separately when the owner authorizes those runs.
 
 ## Coverage
 

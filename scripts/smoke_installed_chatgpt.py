@@ -31,7 +31,18 @@ tools = [modelspell.ToolDefinition("read_evidence", "Read one evidence label.", 
     "type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]})]
 try:
     with tempfile.TemporaryDirectory() as state, chatgpt.ChatGPTAccounts("smoke", state_dir=state) as accounts:
-        profile = fakes.sign_in(fake, accounts)
+        fake.id_overrides = {"nonce": None}
+        try:
+            fakes.sign_in(fake, accounts)
+        except chatgpt.ChatGPTAuthError as exc:
+            assert (exc.reason, exc.diagnostic) == ("identity_invalid", "nonce_invalid")
+        else:
+            raise AssertionError("invalid identity was accepted")
+        (provisional,) = accounts.list_profiles()
+        assert accounts.status(provisional).credential_state == "signed_out"
+        fake.id_overrides = {}
+        profile = fakes.sign_in(fake, accounts, profile=provisional)
+        assert profile.id == provisional.id
         status = accounts.status(profile)
         assert status.signed_in and status.plan_access_granted and status.credential_state == "ready", status
         endpoint = modelspell.Endpoint(kind="chatgpt_plan", profile=profile)

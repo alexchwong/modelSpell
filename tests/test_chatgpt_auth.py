@@ -1194,3 +1194,139 @@ def test_failed_sign_out_requires_cleanup_even_when_metadata_recovers(chatgpt_fa
     with pytest.raises(ChatGPTAuthError) as info:
         attempt.wait()
     assert info.value.reason == "incomplete_sign_out"
+
+
+@pytest.mark.parametrize("claims, expected", [
+    ({"nonce": None}, "nonce_invalid"), ({"nonce": "é"}, "nonce_invalid"),
+    ({"iat": None}, "token_invalid"), ({"iat": "bad"}, "token_invalid"),
+    ({"iat": 4_000_000_000}, "token_not_yet_valid"), ({"nbf": 4_000_000_000}, "token_not_yet_valid"),
+    ({"exp": 1}, "token_expired"), ({"iss": "https://invalid.test"}, "issuer_mismatch"),
+    ({"aud": "dynamic_agent_client"}, "audience_mismatch"),
+    ({"aud": ["oaiapp_issued", "another"], "azp": "another"}, "authorized_party_mismatch"),
+    ({"sid": ""}, "token_invalid"),
+])
+def test_fixed_identity_diagnostic(chatgpt_fake, accounts, claims, expected):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    fake = chatgpt_fake
+    fake.id_overrides = claims
+    attempt = accounts.start_sign_in()
+    assert fake.browser(attempt, client_id="oaiapp_issued")[0][0] == 200
+    with pytest.raises(ChatGPTAuthError) as info:
+        attempt.wait(timeout=5)
+    assert (info.value.reason, info.value.diagnostic) == ("identity_invalid", expected)
+    (profile,) = accounts.list_profiles()
+    assert accounts.status(profile).credential_state == "signed_out"
+    assert not _inference_posts(fake)
+    fake.id_overrides = {"aud": ["oaiapp_issued", "another"], "azp": "oaiapp_issued"}
+    saved = _fakes().sign_in(fake, accounts, profile=profile)
+    assert saved.id == profile.id and accounts.status(saved).credential_state == "ready"
+
+
+def test_non_ascii_state_does_not_consume_callback(chatgpt_fake, accounts):
+    F = _fakes()
+    attempt = accounts.start_sign_in()
+    query = _query(attempt)
+    assert F.get_local(query["redirect_uri"], {"code": "invented", "state": "é"})[0] == 400
+    assert attempt.state == "pending" and not chatgpt_fake.requests
+    assert chatgpt_fake.browser(attempt, client_id="oaiapp_issued")[0][0] == 200
+    assert accounts.status(attempt.wait(timeout=5)).signed_in
+
+
+@pytest.mark.parametrize("failure", ["metadata", "token"])
+def test_cold_refresh_rejects_unusable_successor(chatgpt_fake, fake_keyring, tmp_path, monkeypatch, failure):
+    from modelspell import ConnectError, _plan
+    from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError, DISCOVERY_URL
+
+    fake = chatgpt_fake
+    with ChatGPTAccounts("trial", state_dir=tmp_path) as accounts:
+        p = _fakes().sign_in(fake, accounts)
+        _expire(fake_keyring, accounts, p)
+
+    def rotate(form):
+        prior = fake.refresh.pop(form["refresh_token"])
+        return 200, fake._issue(prior["client_id"], prior["sub"], prior["scope"])
+
+    def resolve(url):
+        if url == DISCOVERY_URL and failure == "metadata":
+            raise ConnectError("synthetic connection failure")
+        return fake.resolve(url)
+
+    fake.refresh_override = rotate
+    if failure == "token":
+        fake.id_overrides = {"iat": 4_000_000_000}
+    monkeypatch.setattr(_plan, "_resolve_url", resolve)
+    for _ in range(2):
+        with ChatGPTAccounts("trial", state_dir=tmp_path) as accounts:
+            (profile,) = accounts.list_profiles()
+            with pytest.raises(ChatGPTAuthError) as info:
+                list_models(Endpoint(kind="chatgpt_plan", profile=profile))
+            assert info.value.reason == accounts.status(profile).credential_state == "renewal_uncertain"
+            assert info.value.diagnostic is None
+    assert len(_token_posts(fake, "refresh_token")) == 1
+    assert not _inference_posts(fake)
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("dependencies", "storage_dependencies_missing"), ("bus", "session_bus_unavailable"),
+    ("service", "secret_service_unavailable"), ("ambiguous", "storage_unavailable"),
+])
+def test_secure_backend_probe_diagnostic(monkeypatch, tmp_path, failure, expected):
+    from contextlib import contextmanager
+    import builtins
+    from modelspell import chatgpt
+
+    _fakes()
+    import secretstorage
+    original = builtins.__import__
+
+    def load(name, *args, **kwargs):
+        if name == "secretstorage" and failure == "dependencies":
+            raise ImportError("synthetic missing dependency")
+        return original(name, *args, **kwargs)
+
+    @contextmanager
+    def connect(_):
+        if failure == "bus":
+            raise OSError("synthetic missing bus")
+        yield object()
+
+    def service(_):
+        if failure == "ambiguous":
+            raise RuntimeError("synthetic ambiguous error")
+        return False
+
+    monkeypatch.setattr(builtins, "__import__", load)
+    monkeypatch.setattr(chatgpt, "_secret_connection", connect)
+    monkeypatch.setattr(secretstorage, "check_service_availability", service)
+    with pytest.raises(chatgpt.ChatGPTAuthError) as info:
+        chatgpt.ChatGPTAccounts("trial", state_dir=tmp_path)
+    assert (info.value.reason, info.value.diagnostic) == ("secure_storage_unavailable", expected)
+    with chatgpt.ChatGPTAccounts("trial", state_dir=tmp_path, storage="session") as accounts:
+        assert not accounts.list_profiles()
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("unreachable", "signing_keys_unavailable"), ("key", "signing_key_or_signature_rejected"),
+    ("signature", "signing_key_or_signature_rejected"),
+])
+def test_signing_key_diagnostics(chatgpt_fake, accounts, monkeypatch, failure, expected):
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from modelspell import ConnectError, _plan
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    fake = chatgpt_fake
+    if failure == "unreachable":
+        def resolve(url):
+            if url.endswith("/jwks.json"):
+                raise ConnectError("private-sentinel")
+            return fake.resolve(url)
+        monkeypatch.setattr(_plan, "_resolve_url", resolve)
+    elif failure == "key":
+        fake.jwks["keys"][0]["kid"] = "different"
+    else:
+        fake.signing_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    with pytest.raises(ChatGPTAuthError) as info:
+        _fakes().sign_in(fake, accounts)
+    assert info.value.diagnostic == expected and "private-sentinel" not in str(info.value)
+    assert not _inference_posts(fake)

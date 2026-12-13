@@ -92,13 +92,15 @@ class ChatGPTAuthError(AuthError):
     """A ChatGPT sign-in, permission, session or credential-storage failure.
 
     reason is a stable machine-readable string. code, param and request_id are safe provider
-    values when available; none of them contains a token.
+    values when available; none of them contains a token. diagnostic is optional advisory detail.
     """
 
     def __init__(self, message: str = "", status: int | None = None, *, reason: str = "auth_failed",
-                 code: str | None = None, param: str | None = None, request_id: str | None = None):
+                 code: str | None = None, param: str | None = None, request_id: str | None = None,
+                 diagnostic: str | None = None):
         super().__init__(message, status)
         self.reason, self.code, self.param, self.request_id = reason, code, param, request_id
+        self.diagnostic = diagnostic
 
 
 class ChatGPTRequestError(BackendError):

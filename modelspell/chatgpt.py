@@ -31,7 +31,7 @@ from typing import Any, Iterator
 from . import _http, _plan
 from ._cancel import CancelHandle, _Stop, _Watch, _call_until
 from ._plan import ISSUER, USAGE_SETTINGS_URL, ChatGPTAuthError, ChatGPTProfile, ChatGPTRequestError
-from .errors import Cancelled, ConfigError, ModelSpellError
+from .errors import Cancelled, ConfigError, ModelSpellError, ResponseFormatError
 
 __all__ = ["ChatGPTAccounts", "ChatGPTProfile", "ChatGPTStatus", "SignInAttempt", "SignOutResult",
            "ChatGPTAuthError", "ChatGPTRequestError", "CREDENTIAL_STATES", "USAGE_SETTINGS_URL"]
@@ -78,18 +78,23 @@ def _deps():
 
 def _open_secret_service() -> Any:
     """Select only the Linux Secret Service backend."""
+    connected = False
     try:
         from keyring.backends import SecretService
         import secretstorage
-    except ImportError:
-        return None
-    try:
         with _secret_connection(time.monotonic() + 2) as connection:
+            connected = True
             if secretstorage.check_service_availability(connection):
                 return SecretService.Keyring()
+            raise _StorageError(diagnostic="secret_service_unavailable")
+    except ImportError:
+        raise _StorageError(diagnostic="storage_dependencies_missing") from None
+    except _StorageError:
+        raise
+    except (OSError, KeyError, ValueError):
+        raise _StorageError(diagnostic="storage_unavailable" if connected else "session_bus_unavailable") from None
     except Exception:
-        pass
-    return None
+        raise _StorageError() from None
 
 
 def _qualified(backend: Any) -> bool:
@@ -125,7 +130,11 @@ def _secret_service_locked(backend: Any) -> bool:
         with _secret_connection(time.monotonic() + 2) as connection:
             return secretstorage.Collection(connection).is_locked()
     except Exception:
-        return True
+        raise _StorageError() from None
+
+
+def _matches_ascii(value: Any, expected: str) -> bool:
+    return isinstance(value, str) and value.isascii() and hmac.compare_digest(value, expected)
 
 
 def _auth_error(message: str, reason: str, **kw: Any) -> ChatGPTAuthError:
@@ -200,7 +209,10 @@ def _get_json(url: str, timeout: float, deadline: float | None = None) -> Any:
 def _same_origin(url: Any) -> bool:
     if not isinstance(url, str):
         return False
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:
+        return False
     return (parts.scheme == "https" and parts.netloc == urllib.parse.urlsplit(ISSUER).netloc
             and not parts.fragment and parts.username is None)
 
@@ -291,7 +303,14 @@ class SignOutResult:
 
 
 class _StorageError(Exception):
-    pass
+    def __init__(self, message="secure storage is unavailable", *, diagnostic="storage_unavailable"):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+def _storage_error(exc: _StorageError) -> ChatGPTAuthError:
+    return _auth_error("secure credential storage (Linux Secret Service) is unavailable",
+                       "secure_storage_unavailable", diagnostic=exc.diagnostic)
 
 
 class _LockTimeout(Exception):
@@ -331,7 +350,7 @@ class _SecureStore:
 
     def check(self) -> None:
         if _secret_service_locked(self._backend):
-            raise _StorageError("the Secret Service collection is locked or unavailable")
+            raise _StorageError(diagnostic="collection_locked")
 
     def _operation(self, action: str, pid: str, *, value: str | None = None,
                    deadline: float | None = None):
@@ -351,6 +370,8 @@ class _SecureStore:
             if action == "put":
                 return self._backend.set_password(self._service, pid, value)
             return self._backend.delete_password(self._service, pid)
+        except _StorageError:
+            raise
         except PasswordDeleteError:
             if action != "delete":
                 raise _StorageError("secure storage operation failed") from None
@@ -365,7 +386,8 @@ class _SecureStore:
         query = self._backend._query(self._service, pid)
         with _secret_connection(deadline) as connection:
             collection = Collection(connection)
-            collection.ensure_not_locked()
+            if collection.is_locked():
+                raise _StorageError(diagnostic="collection_locked")
             item = next(collection.search_items(query), None)
             if action == "get":
                 return item.get_secret().decode("utf-8") if item is not None else None
@@ -600,7 +622,7 @@ class SignInAttempt:
             if self._state != "pending" or time.monotonic() >= self._expires:
                 return 400, "This sign-in attempt is no longer active."
             token = self._state_token
-            if not isinstance(params.get("state"), str) or not hmac.compare_digest(params["state"], token):
+            if not _matches_ascii(params.get("state"), token):
                 return 400, "Callback not recognized."
             self._state = "received"  # one use: later callbacks cannot activate it
             code, error, client = params.get("code"), params.get("error"), params.get("client_id")
@@ -770,11 +792,12 @@ class ChatGPTAccounts:
         except OSError as exc:
             raise ConfigError(f"cannot use state_dir: {exc.strerror or exc}") from None
         if storage == "secure":
-            backend = _open_secret_service()
-            if backend is None or not _qualified(backend):
-                raise _auth_error("secure credential storage (Linux Secret Service) is unavailable; install "
-                                  "'modelSpell[chatgpt]', start and unlock the Secret Service, or explicitly "
-                                  "choose storage='session'", "secure_storage_unavailable")
+            try:
+                backend = _open_secret_service()
+                if backend is None or not _qualified(backend):
+                    raise _StorageError()
+            except _StorageError as exc:
+                raise _storage_error(exc) from None
             self._store: Any = _SecureStore(backend, f"modelspell-chatgpt:{app_name}:{self._host_id}")
         else:
             self._store = _SessionStore()
@@ -912,9 +935,8 @@ class ChatGPTAccounts:
     def _read_record(self, pid: str) -> dict | None:
         try:
             return self._store.get(pid)
-        except _StorageError:
-            raise _auth_error("secure credential storage is locked or unavailable",
-                              "secure_storage_unavailable") from None
+        except _StorageError as exc:
+            raise _storage_error(exc) from None
 
     # -- public operations --
     def list_profiles(self) -> tuple[ChatGPTProfile, ...]:
@@ -940,9 +962,8 @@ class ChatGPTAccounts:
         _deps()
         try:
             self._store.check()
-        except _StorageError:
-            raise _auth_error("secure credential storage is locked or unavailable",
-                              "secure_storage_unavailable") from None
+        except _StorageError as exc:
+            raise _storage_error(exc) from None
         if profile is None:
             if label is None:
                 label = f"ChatGPT account {len(self.list_profiles()) + 1}"
@@ -1202,39 +1223,63 @@ class ChatGPTAccounts:
     def _validate_id_token(self, token: str, client_id: str, *, nonce: str | None, subject: str | None) -> dict:
         jwt, _ = _deps()
         config = self._oidc_config(_AUTH_TIMEOUT)
+
+        def invalid(diagnostic: str) -> ChatGPTAuthError:
+            return _auth_error("ID token validation failed", "identity_invalid", diagnostic=diagnostic)
+
         try:
             header = jwt.get_unverified_header(token)  # only to select a trusted key by kid
-            if header.get("alg") != "RS256":
-                raise ValueError("ID token algorithm is not RS256")
+        except (jwt.PyJWTError, ValueError, TypeError):
+            raise invalid("token_invalid") from None
+        rejected_key = "signing_key_or_signature_rejected"
+        if header.get("alg") != "RS256":
+            raise invalid(rejected_key)
+        try:
             keys = _get_json(config["jwks_uri"], _AUTH_TIMEOUT)
+        except ResponseFormatError:
+            raise invalid(rejected_key) from None
+        except ModelSpellError:
+            raise invalid("signing_keys_unavailable") from None
+        try:
             if not isinstance(keys, dict) or not isinstance(keys.get("keys"), list):
-                raise ValueError("JWKS has no key list")
+                raise ValueError()
             raw = next((k for k in keys["keys"] if isinstance(k, dict) and k.get("kid") == header.get("kid")), None)
             if raw is None or raw.get("kty") != "RSA" or raw.get("use") not in (None, "sig") \
                     or raw.get("alg") not in (None, "RS256"):
-                raise ValueError("no trusted RSA signing key for the ID token")
+                raise ValueError()
             key = jwt.PyJWK.from_dict(raw, algorithm="RS256").key
             if key.key_size < 2048:
-                raise ValueError("ID token signing key is too small")
-            required = ["iss", "aud", "sub", "exp", "iat"] + (["nonce"] if nonce is not None else [])
+                raise ValueError()
+        except Exception:
+            raise invalid(rejected_key) from None
+        required = ["iss", "aud", "sub", "exp", "iat"] + (["nonce"] if nonce is not None else [])
+        try:
             claims = jwt.decode(token, key, algorithms=["RS256"], audience=client_id, issuer=ISSUER,
                                 leeway=_LEEWAY, options={"require": required})
-        except ModelSpellError as exc:
-            raise _auth_error(f"identity validation could not fetch signing keys: {type(exc).__name__}",
-                              "identity_invalid") from None
-        except Exception as exc:
-            raise _auth_error(f"ID token validation failed ({type(exc).__name__})", "identity_invalid") from None
-        if nonce is not None and not (isinstance(claims.get("nonce"), str)
-                                      and hmac.compare_digest(claims["nonce"], nonce)):
-            raise _auth_error("ID token nonce does not match this sign-in", "identity_invalid")
+        except jwt.InvalidSignatureError:
+            raise invalid(rejected_key) from None
+        except jwt.InvalidIssuerError:
+            raise invalid("issuer_mismatch") from None
+        except jwt.InvalidAudienceError:
+            raise invalid("audience_mismatch") from None
+        except jwt.ExpiredSignatureError:
+            raise invalid("token_expired") from None
+        except jwt.ImmatureSignatureError:
+            raise invalid("token_not_yet_valid") from None
+        except jwt.MissingRequiredClaimError as exc:
+            raise invalid("nonce_invalid" if nonce is not None and exc.claim == "nonce" else "token_invalid") from None
+        except Exception:
+            raise invalid("token_invalid") from None
+        if nonce is not None and not _matches_ascii(claims.get("nonce"), nonce):
+            raise invalid("nonce_invalid")
         if not isinstance(claims.get("sub"), str) or not claims["sub"]:
-            raise _auth_error("ID token has no subject", "identity_invalid")
+            raise invalid("token_invalid")
         if isinstance(claims.get("aud"), list) and len(claims["aud"]) > 1 and claims.get("azp") != client_id:
-            raise _auth_error("ID token authorized party differs from this client", "identity_invalid")
+            raise invalid("authorized_party_mismatch")
         if "sid" in claims and (not isinstance(claims["sid"], str) or not claims["sid"]):
-            raise _auth_error("ID token has an invalid session reference", "identity_invalid")
+            raise invalid("token_invalid")
         if isinstance(claims.get("iat"), (int, float)) and claims["iat"] > time.time() + _LEEWAY:
-            raise _auth_error("ID token was issued in the future", "identity_invalid")
+            raise invalid("token_not_yet_valid")
         if subject is not None and claims["sub"] != subject:
             raise _auth_error("the signed-in account differs from the selected registration", "identity_mismatch")
         return claims
@@ -1333,9 +1378,8 @@ class ChatGPTAccounts:
                             self._store.put(pid, record)
                     if not isinstance(self._store, _SessionStore):
                         self._store.put(pid, record)
-                except _StorageError:
-                    raise _auth_error("secure credential storage is locked or unavailable",
-                                      "secure_storage_unavailable") from None
+                except _StorageError as exc:
+                    raise _storage_error(exc) from None
                 meta.update(subject=claims["sub"], email=email, name=name, generation=generation,
                             pending_cleanup=False, client_id=client_id)
                 try:
@@ -1407,9 +1451,8 @@ class ChatGPTAccounts:
 
         try:
             save(dict(record, renewal_in_progress=True))
-        except _StorageError:
-            raise _auth_error("secure credential storage is locked or unavailable",
-                              "secure_storage_unavailable") from None
+        except _StorageError as exc:
+            raise _storage_error(exc) from None
         secret_values = (record.get("refresh_token"), record.get("access_token"), record.get("id_token"))
         body = WebApplicationClient(meta["client_id"]).prepare_refresh_body(
             refresh_token=record["refresh_token"], resource=RESOURCE, client_id=meta["client_id"])
@@ -1445,7 +1488,7 @@ class ChatGPTAccounts:
             tokens = _tokens(doc, require_id=False, now=time.time())
             if tokens.id_token is not None:
                 self._validate_id_token(tokens.id_token, meta["client_id"], nonce=None, subject=meta.get("subject"))
-        except (ValueError, ChatGPTAuthError):
+        except (ValueError, ModelSpellError):
             raise _auth_error("renewal returned an unusable response; sign in again", "renewal_uncertain") from None
         scope = list(tokens.scope) if tokens.scope is not None else list(record.get("scope") or ())
         successor = dict(record, version=int(record.get("version") or 0) + 1, access_token=tokens.access_token,
