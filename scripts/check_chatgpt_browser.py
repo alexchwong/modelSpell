@@ -31,10 +31,18 @@ async def check(browser, scenario):
         delivered = asyncio.Event()
         failure = []
         navigations = []
+        launch_statuses = []
         fault = scenario
         try:
             context = await browser.new_context(service_workers="block")
             ui_origin = urlsplit(server.url).netloc
+
+            def record_launch_status(response):
+                url = urlsplit(response.url)
+                if (url.scheme, url.netloc, url.path) == ("http", ui_origin, "/api/chatgpt/login"):
+                    launch_statuses.append(response.status)
+
+            context.on("response", record_launch_status)
 
             async def route_request(route):
                 try:
@@ -95,9 +103,11 @@ async def check(browser, scenario):
                     await sign_in.click()
                 popup = await popup_event.value
                 try:
-                    await popup.get_by_text("Synthetic consent", exact=True).wait_for()
+                    await popup.get_by_text("Synthetic consent", exact=True).wait_for(timeout=8000)
                 except Exception:
-                    raise AssertionError(f"popup interception · matched {len(navigations)} · errors {len(failure)}") from None
+                    raise AssertionError(
+                        f"popup interception · local launch status {launch_statuses} · "
+                        f"matched {len(navigations)} · errors {len(failure)}") from None
                 assert await popup.evaluate("window.opener === null"), "popup opener"
                 attempt = navigations[-1]
                 (code, _), query = await asyncio.to_thread(fake.browser, attempt)
@@ -154,9 +164,11 @@ async def check(browser, scenario):
 
 async def main(chromium):
     async with async_playwright() as driver:
+        # The full Chromium browser exercises the popup navigation path used by the UI.
+        # The headless shell did not deliver the redirected popup request to the context router.
         browser = await driver.chromium.launch(
-            executable_path=chromium, args=["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
-                                            "--no-proxy-server"])
+            channel="chromium" if chromium is None else None, executable_path=chromium,
+            args=["--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1", "--no-proxy-server"])
         try:
             for scenario in ("retry", "reload failure", "stale reload"):
                 try:

@@ -65,7 +65,7 @@ def test_browser_step_only_runs_for_pr_and_devel():
     (step,) = [s for s in workflow.split("      - name: ") if "scripts/check_chatgpt_browser.py" in s]
     condition, run = step.split("        run: |", 1)
     expression = " ".join(condition.split("if: >-", 1)[1].split()).replace("&&", "and").replace("||", "or")
-    assert "requirements-chatgpt-browser.txt" in run and "playwright install --with-deps chromium" in run
+    assert "requirements-chatgpt-browser.txt" in run and "playwright install --with-deps --no-shell chromium" in run
     assert "continue-on-error" not in step
     for event, ref, eligible in [
         ("pull_request", "refs/pull/1/merge", True), ("push", "refs/heads/devel", True),

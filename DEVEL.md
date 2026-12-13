@@ -512,7 +512,7 @@ when launching with `--chatgpt-storage session` or the default secure storage.
 
 ```bash
 .venv/bin/python -m pip install -r scripts/requirements-chatgpt-browser.txt
-.venv/bin/python -m playwright install --with-deps chromium
+.venv/bin/python -m playwright install --with-deps --no-shell chromium
 .venv/bin/python scripts/check_chatgpt_browser.py
 ```
 
