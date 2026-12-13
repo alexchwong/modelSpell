@@ -1,0 +1,225 @@
+# 🟨 Review · modelSpell frictionless ChatGPT authentication v1
+
+**ADP REVIEW SPEC · ADP 1.2.4 · 13 December 2026 · Spec at b2ad949, baseline devel dab48a5**
+
+Reviewed in a fresh session, separate from the one that wrote the spec. Read-only: no repository changes, commits or live provider use.
+
+**Correction, 13 Dec 2026, made before this review was committed.** An earlier copy of this review said the WSL2 incident and OpenAI's open-source guidance were new evidence for reopening the 0.4.2 storage and sign-out decisions. That was wrong:
+
+- The contract, dated 11 Dec 2026, cites the same OpenAI pages ([O2], [O3], [O5]).
+- It deliberately forbids plaintext token files (contract line 192), which is stricter than OpenAI's `0600` file example.
+- It expects WSL2 without Secret Service, and makes session mode the answer to it (lines 19, 192 and 455).
+- OpenAI's sessions page recommends refresh-token revocation with retry and serialized refresh across processes. The earlier copy marked both as "not covered" by OpenAI's guidance.
+
+This copy corrects M7 and sections 1 and 4, and withdraws the MUSK AUDIT recommendation. The other findings are unchanged.
+
+## 🟨 Verdict
+
+The review is complete. The spec is **not ready for implementation handoff**. It has 1 blocking finding, 8 material findings and 4 optional ones.
+
+The spec is careful about safety, but three of its mechanisms do not change what the user gets:
+
+- the bounded five-second recheck (D3),
+- a second install extra (R1),
+- concurrent storage managers in the UI (D2/R3).
+
+The most serious correctness problem is D3. It rescues only clock errors of about 5–10 seconds, and only at sign-in. On today's code, the same error makes renewal fail after the refresh token has been used. The spec accepts that outcome (A08), so an apparently fixed session can break within the hour.
+
+The spec says OpenAI's provider pages were unreachable. This review read stored copies of them. Their ID-token checks do not include `iat` or `nbf`, which undercuts the reason the spec gives for keeping the strict issued-at check (M2). OpenAI's storage example, an owner-only `0600` file, is not new: the contract had already seen it and chose stricter storage on purpose.
+
+The owner also asked whether the existing implementation is more complex than other apps' ChatGPT sign-in. Section 4 compares them mechanism by mechanism. Most of the extra machinery either follows OpenAI's guidance or reflects stricter choices the owner approved. Nothing new justifies reopening it, so this spec should simply stop adding layers.
+
+## 🟦 1. Baseline and method
+
+- **Repository and spec location.** The repository is `alexchwong/modelSpell`. The baseline is `dab48a5`, the devel tip. The spec file is `docs/modelSpell_chatgpt_frictionless_auth_v1.md.txt` at `b2ad949` on branch `docs/chatgpt-login-verification-v1`. That branch forks from `353177b` and lacks devel's three diagnostics commits. This does not affect the review, because the spec's content targets `dab48a5`.
+- **What was inspected.** `modelspell/chatgpt.py`, `modelspell/_plan.py`, `modelspell/_http.py`, `ui/server.py`, `pyproject.toml`, `.github/workflows/tests.yml`, `scripts/build_release.py`, `tests/chatgpt_fake.py`, the ChatGPT tests, the 0.4.2 ChatGPT contract (`docs/modelspell_0.4.2_chatgpt_plan_spec_v1.1.md`), the diagnostics amendment and the design history.
+- **Checks run in this session:**
+  - Baseline: `tests/test_chatgpt_auth.py`, `tests/test_ui_chatgpt.py` and `tests/test_chatgpt_verification.py` give 148 passed, on Python 3.13.18 with the full extra.
+  - PyJWT 2.8.0, 2.9.0 and 2.15.1 with a 5-second leeway: `iat` or `nbf` +5 s is accepted, and +8 s and +100 s raise `ImmatureSignatureError`. The time checks run before the audience check, which confirms what the spec says.
+  - Skew probe against the repository's fake provider, on a host with no session bus:
+    - secure construction fails with `secure_storage_unavailable / session_bus_unavailable`;
+    - session sign-in with an ID token issued 8 s ahead fails with `identity_invalid / token_not_yet_valid`;
+    - a renewal whose response carries an ID token 8 s ahead ends in `renewal_uncertain` after one refresh POST, and the profile then reports `renewal_uncertain`.
+- **Upstream sources.** Upstream files were read at the spec's pinned SHAs: Cline `codex.ts` and the VS Code `oauth.ts`, OpenClaw `token-sharing-oauth.runtime.ts`, `token-sharing.ts`, `package.json` and `docs/concepts/oauth.md`, and jose 6.2.18 `jwt_claims_set.ts`. The spec's descriptions of them are accurate.
+- **Provider pages.** These are stored copies retrieved through the fetch tool on 11–12 Dec 2026. The fetch tool returns summaries, so wording below is paraphrased.
+  - Sign-in page: validate the ID token's signature against OpenAI's JWKS, plus issuer, audience (the issued client), expiry and nonce. There is nothing on `iat`, `nbf` or leeway. The example credential record holds the access, refresh and ID tokens and is written atomically with `0600` permissions under an app config path.
+  - Profiles and sessions page:
+    - keep tokens in protected local storage;
+    - serialize refreshes so that two processes cannot race a rotating token;
+    - on sign-out, revoke the refresh token at the discovery `revocation_endpoint`, retrying network and 5xx failures;
+    - clear the tokens locally, and tell the user if revocation was not confirmed;
+    - keep the account-to-client mapping and the host ID.
+
+    The page does not cover a crash during token rotation.
+  - Token reference page: access tokens last one hour. Refresh returns a new access token and a replacement refresh token. The page does not say whether refresh returns an ID token. Only the access-token claims are documented, and they include `nbf`.
+- **Not checked:** OpenAI's actual ID-token claims, including whether `nbf` is present; whether a real refresh returns an ID token; the clock offset on the owner's host; and the size of OpenClaw's shared plugin-SDK OAuth runtime and its auth-profile store.
+
+## 🟥 2. Blocking
+
+### B1 · Undisclosed public API addition
+
+- **Evidence.** R5 adds two read-only, thread-safe properties to the public `SignInAttempt`: `clock_offset_seconds` and `time_recheck`. It also adds optional fields to the CLI JSON output. The owner summary and D1–D3 do not name either change. The summary says only that downstream apps get recovery "through public APIs".
+- **Why it matters.** Every downstream ChatGPT caller sees a public interface change. Under ADP §9, an undisclosed material addition blocks handoff to implementation.
+- **Smallest fix.** If M1 is accepted, delete `time_recheck`. Carry the advisory offset as one optional attribute on the existing `ChatGPTAuthError`, which already carries an optional advisory `diagnostic` (`_plan.py:91–103`). Set it only for time-related identity failures. Name this one addition in the summary.
+- **Owner decision:** yes.
+
+## 🟨 3. Material
+
+### M1 · The bounded recheck (D3) works like a ~10 s tolerance, covers a narrow band, and leaves renewal broken
+
+- **Evidence.**
+  - The validator uses a 5 s leeway (`chatgpt.py:57`, `1272–1275`) and also checks for a future `iat` explicitly (`1298`).
+  - A token rejected at +8 s passes after the pause only because local time moves on. In effect, the window widens to about 10 s, which the spec rules out by name ("no combined ten-second leeway").
+  - The pause adds no protection, because the token is nonce-bound and arrived directly over TLS.
+  - The spec records the incident's offset as unknown (§1).
+  - Renewal revalidates any returned ID token with no recheck (`chatgpt.py:1508–1513`). The probe shows a persistent 8 s skew ends in `renewal_uncertain`, and A08 makes that the required result.
+  - Access tokens last one hour, so the next renewal comes within the hour. Whether it breaks depends on whether the real refresh returns an ID token. The provider docs do not say. The repository's fake leaves it out, so tests would not show the failure. OpenClaw's code handles both cases (`oc runtime 193–197`).
+  - The pause also aborts on a wall-clock jump (R4 step 3). A clock correction landing during the pause is exactly that, so the rule turns a likely success into a failure.
+- **Why it matters.**
+  - D3 is the most concurrency-sensitive part of the spec: three deadlines, an interruptible wait, the clock-jump rule, public progress state, and A06–A08.
+  - It does not resolve a persistent skew, because fixing the clock is still required.
+  - The summary's claim to "keep … the existing five-second tolerance" hides the real widening.
+- **Smallest fix.**
+  - Delete D3 and ship diagnosis only. The user corrects the clock, which also fixes renewal.
+  - If the owner still wants automatic tolerance, choose it in M2 as an explicit validation change applied the same way to sign-in and renewal, not as a wait.
+- **Owner decision:** yes (D3).
+
+### M2 · The policy reason given for keeping the future-`iat` rejection is wrong
+
+- **Evidence.**
+  - Spec §2 says that dropping the check "would weaken the approved policy". The contract requires signature, issuer, audience, expiry, nonce and subject (`docs/modelspell_0.4.2_chatgpt_plan_spec_v1.1.md:180`). The future-`iat` rejection and the 5 s leeway are implementation choices recorded in `docs/modelspell_design_history.md:292`.
+  - OpenAI's sign-in guidance lists the same checks as the contract, with nothing on `iat` or `nbf`.
+  - Neither upstream rejects a future `iat`. Cline decodes the ID token without verifying it (`codex.ts` `decodeJwtPayload`, around line 242). OpenClaw calls jose with no `maxTokenAge` (`oc runtime 126–153`), and jose checks a future `iat` only under that option (`jwt_claims_set.ts`, `maxTokenAge` block).
+  - OpenClaw is stricter than modelSpell on `nbf`: it allows zero tolerance.
+- **Why it matters.** The owner is being asked to approve a complex workaround on the premise that a simpler fix is not allowed.
+- **Smallest fix.** Correct the statement and present two options:
+  - **(a)** Keep the rejection, diagnose, and have the user fix the clock. The reviewer recommends this until a measured skew shows users cannot fix it themselves.
+  - **(b)** Accept a future `iat` up to the five-minute attempt lifetime, only for ID tokens received directly from the token endpoint: nonce-bound at sign-in, subject-bound at renewal. Keep `nbf` at 5 s.
+
+  Option (b) changes trust policy. It needs owner approval and a design-history entry.
+- **Owner decision:** yes.
+
+### M3 · Acceptance can mark the incident resolved without testing renewal
+
+- **Evidence.** V01 and V03 observe sign-in, grant and catalog. Renewal happens about an hour later and is never exercised under the same clock.
+- **Why it matters.** A sign-in that passes on WSL2 could be recorded as fixing the incident while the next renewal fails.
+- **Smallest fix.** Record the measured offset. Claim the WSL2 incident resolved only after one of these:
+  - the offset is ≤5 s after correction; or
+  - one renewal succeeds under the same clock.
+- **Owner decision:** no.
+
+### M4 · The browser-vs-Linux comparison parses HTTP `Date` headers where the server controls the payload
+
+- **Evidence.** R4 compares the browser clock with the local UI server's HTTP `Date` header. It then specifies how to handle missing, malformed, duplicate, cached and ambiguous dates. The UI server is modelSpell's own code (`ui/server.py` `_send`).
+- **Why it matters.** Whole-second headers are less precise than a timestamp in the response body, and they need parsing and handling for cases that cannot otherwise happen.
+- **Smallest fix.**
+  - Have the authenticated status JSON return Linux epoch milliseconds. The browser brackets the request with `Date.now()` and `performance.now()`.
+  - Keep the conservative-bound rule only for the library's estimate, which uses the token exchange's HTTP `Date` (the only reference available there).
+- **Owner decision:** no.
+
+### M5 · Dual managers and per-request storage binding (D2/R3) protect against something today's code already blocks
+
+- **Evidence that the hazard is already blocked:**
+  - Requests are sent through the profile handle's own manager (`_plan.py:125–142`).
+  - UI Send uses the saved handle (`ui/server.py:730–738`), then calls `account_manager().status(profile)`. That call rejects a handle from another manager (`chatgpt.py:947–950`).
+  - The connection-ID fence already rejects stale Sends (`ui/server.py:731–732`).
+  - Saving a non-ChatGPT configuration already clears the saved ChatGPT connection (`ui/server.py:668–669`).
+- **Evidence that the library already keeps the modes apart:**
+  - The mode is written into the provisional metadata (`chatgpt.py:1316`).
+  - Listing filters registrations by mode (`968`).
+  - A returning sign-in refuses a registration from the other mode (`998`).
+- **Why it matters.** R3 adds a storage value to eight request types, changes the form allowlist, needs stale-page reloads and mode-scoped bookkeeping, and adds a two-tab cross-mode test matrix (A03/A04). None of this adds isolation. Its only gain is that a saved connection survives a storage switch made in the draft.
+- **Smallest fix.** Keep one manager at a time.
+  - The mode is chosen before the first manager is created. That covers the incident: secure construction fails, there is nothing to close, and **Use this session** creates the session manager in the same process.
+  - Switching after a manager exists is an explicit action. It is refused while a sign-in or ChatGPT request is active. It closes the old manager and clears the saved ChatGPT connection, as changing provider already does. It warns that session credentials will be discarded.
+- **Owner decision:** yes (D2).
+
+### M6 · The `[chatgpt-session]` extra is not needed for the outcome
+
+- **Evidence.**
+  - The incident's second launch used `.[dev,chatgpt]` in session mode and reached token validation (spec §1).
+  - Session mode never imports keyring, secretstorage or jeepney. Only `_open_secret_service`, `_qualified` and `_SecureStore` do.
+  - This review's probe, with the full extra installed and no session bus: secure mode fails at construction, and session mode reaches validation.
+- **Why it matters.** The extra adds a third clean-install environment to `--smoke-extra`, A01, the packaging tests and the docs. All it buys is a smaller dependency set.
+- **Smallest fix.** Delete the new extra. Keep R1's documentation of the Secret Service prerequisites and of what session mode stores on disk. V01 then installs `.[dev,chatgpt]`.
+- **Owner decision:** yes (D1).
+
+### M7 · The summary does not say that **Remember me** stays unusable on stock WSL2
+
+- **Evidence.**
+  - Secure mode needs a reachable Secret Service with an unlocked collection (`chatgpt.py:79–97`, `368–370`). The incident host had none.
+  - The contract forbids plaintext or fallback stores, and makes session mode the planned answer when secure storage is unavailable (contract lines 190, 192 and 455). This is a known, accepted limitation, not a defect.
+- **Why it matters.** On the incident's platform, every UI start will need a browser sign-in. The "frictionless" summary does not say so.
+- **Smallest fix.** State the limitation in the owner summary.
+- **Owner decision:** no. The storage policy stays as approved.
+
+### M8 · Most of the "Cline and OpenClaw reuse" already exists in the baseline
+
+- **Evidence.** The baseline already has:
+  - a listener bound before the URL is built (`chatgpt.py:541`);
+  - PKCE S256 (`538–540`), state and nonce (`536–537`);
+  - dynamic registration and reconnect on the issued client (`989`, `1016`);
+  - identity-only versus plan access (`1587–1588`);
+  - serialized renewal (`923–940`).
+
+  The one new obligation in section 2 is guidance when the listener cannot bind. It is borrowed from Cline's fixed port 1455 (`codex.ts:27–35`, `315–330`). modelSpell binds port 0, so it does not have that failure.
+- **Why it matters.** The section reads as new scope but adds almost nothing. It also takes attention away from the one upstream difference that bears on the incident: neither app rejects a future issued-at time (M2).
+- **Smallest fix.** Collapse section 2 to a reference list. Drop the bind-failure requirement in R2.4, or reduce it to mapping an `OSError` from `start_sign_in` to an existing reason.
+- **Owner decision:** no.
+
+## 🟪 Optional (defer by default)
+
+- **O1.** Requiring a storage choice on every unflagged launch (R2.1) adds a click for users whose secure storage works. The UI could remember the last choice as non-secret state. This is a preference.
+- **O2.** Session mode still writes the subject, email and name to disk. R1 discloses this. Word **This session** so it does not suggest that nothing is stored.
+- **O3.** OpenClaw holds the browser's callback response until validation finishes (`deferResponse`, runtime line 350), so the browser shows the real outcome. modelSpell's receipt-only page is still justified, because `wait()` can start later. Leave it unchanged.
+- **O4.** A06–A08 can only simulate time by patching PyJWT internals, because PyJWT does not accept an injected `now`. This goes away if D3 is deleted.
+
+## 🟨 4. Is the existing ChatGPT auth over-built compared with other apps?
+
+This compares mechanisms, not just line counts. Line counts mislead here: OpenClaw and Cline both sit on host runtimes that this review did not size.
+
+| Concern | modelSpell (dab48a5) | OpenClaw (9c96fe8) | Cline (e75f316) | OpenAI open-source guidance |
+|---|---|---|---|---|
+| Auth core size | `chatgpt.py` 1,609 + `_plan.py` 142 lines | 526 + 20 lines, on top of a shared plugin-SDK OAuth runtime and auth-profile store | `codex.ts` 479, plus the VS Code wrapper | n/a |
+| ID-token checks | Signature, issuer, audience, `azp`, nonce, `sub`, `sid`, `exp`, future `iat`, `nbf`; 5 s leeway | Signature, issuer, audience, `azp`, nonce, `sub`, `exp`, `nbf` with zero tolerance; no future-`iat` check | None (decoded without verification) | Signature, issuer, audience, expiry, nonce |
+| Persistent storage | Secret Service only, through direct D-Bus item calls with deadlines and prompt refusal | SQLite state | Host secret storage | "Protected local" storage; the example is an atomic `0600` file |
+| Refresh concurrency | Thread lock, `flock` and generation checks | Comments say a shared owner serializes it | In-process promise de-duplication | Serialize refreshes across processes |
+| Crash safety during rotation | In-progress marker, quarantine of an unpersistable successor, `renewal_uncertain` | Marks the outcome unknown once the token response has arrived | Clears credentials on invalid grant | Replace all fields together, atomically; nothing on crashes |
+| Sign-out | Fence, durable invalidation, verified deletion, remote revocation with retry, three outcomes, restart safety, session revocation racing renewal | No revocation in the inspected files | Clears local secrets | Revoke at the discovery endpoint with retry; clear locally; report unconfirmed revocation; keep the client mapping |
+| Handle integrity | HMAC-sealed handles per manager | Profile IDs | n/a | n/a |
+| Test and verification surface | About 3,550 lines (tests, fake, Chromium check, smoke), plus a 401-line CLI harness | Not inspected | Not inspected | n/a |
+
+**Where the extra size is justified.**
+
+- modelSpell is a reusable library with no host runtime. It has to provide its own callback server, cancellation, storage and locking, using Python threads.
+- Locking across processes, refresh-token revocation with retry, and reporting unconfirmed revocation all follow OpenAI's guidance. Cline and OpenClaw doing less here does not make modelSpell over-built.
+- Bounded failure reporting fits a public API.
+
+**Where modelSpell goes beyond both its peers and OpenAI's guidance.** These four items come from reading the code; I have not measured their size.
+
+1. **Secret-Service-only persistence.** It costs about 150 lines plus a whole family of storage diagnostics, and it is unavailable on stock WSL2. This is the stricter-than-OpenAI storage choice that contract lines 190–192 made on purpose.
+2. **Durable invalidation on top of revocation.** This covers `generation`, `invalidated_through`, `pending_cleanup`, `restart_safe` and the `incomplete_sign_out` state. It exists mostly because a Secret Service deletion can fail independently of everything else. It is specified in contract §5.5.
+3. **Quarantine.** It is only used to revoke at sign-out (contract line 204).
+4. **HMAC-sealed handles.** Nothing inside one process is a trust boundary they protect. This is a design-history choice, not a contract term.
+
+Separately, `examples/chatgpt_plan.py` is a verification harness rather than an example.
+
+None of this is new evidence:
+
+- The contract chose items 1–3 knowing OpenAI's guidance and the WSL2 limitation.
+- The incident shows the fallback's UI friction. This spec already addresses that.
+
+Under ADP, these approved decisions stay closed. A MUSK AUDIT is worth running only if the owner wants to revisit them for simplicity's sake; it would not be triggered by evidence. This spec should simply stop adding layers: D3, the second extra and dual managers.
+
+## 🟦 5. What a revised v2 would keep
+
+These are pointers, not a rewrite.
+
+- R1 documentation only.
+- R2's in-process choice and **Use this session** fallback, with one manager at a time.
+- R4's library estimate from the exchange `Date`, reported as an advisory attribute on the existing error.
+- The UI pre-check using a JSON timestamp, with guidance and no automatic retry.
+- Matching subsets of A01, A02, A05 and A09.
+- V01 updated with offset measurement and the M3 rule.
+
+Gates and authorizations stay as written.
