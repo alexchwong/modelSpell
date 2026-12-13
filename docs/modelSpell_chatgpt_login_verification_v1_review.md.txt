@@ -1,0 +1,162 @@
+# 🟨 Review: ModelSpell ChatGPT login diagnostics and automated verification v1
+
+**ADP REVIEW SPEC · 13 December 2026 · Deep · Independent review (Claude, fresh session; not the spec author)**
+**Spec reviewed** · `docs/modelSpell_chatgpt_login_verification_v1.md.txt` at `40afe0d` on `docs/chatgpt-login-verification-v1`
+**Baseline inspected** · modelSpell `devel` `353177b2c7c6a7afa70ea1e3562dd7fe0c5bb68a` (the spec commit's only parent)
+
+## 🟨 Verdict
+
+**Review complete. No blocking findings. Five material findings, seven optional.** The risky classification is right. The baseline evidence is accurate wherever I could check it. The UI defect is real and its root cause is confirmed. The spec preserves every identity check.
+
+The main problem is order. The spec puts the one unknown that matters, which WSL2 check failed, after all the CLI, UI and CI work. The library already reports which check failed. The example helper just drops that text. A one-line helper change, or a short owner-run script against the baseline, could identify the failing check before any of R2–R4 is built. Everything else is trimming: a smaller diagnostic vocabulary, no `--sole-profile`, a smaller A08, and stating that the browser step will gate releases.
+
+Handoff to implementation should wait for a v2 that resolves M1–M5, with owner decisions on D1–D4 below.
+
+## 🟦 Basis and verification
+
+The attached chat upload was an incomplete copy. It started at R3 and was decoded as CP950 (`·` → `¡P`, emoji → `??`). This review uses the complete committed copy at `40afe0d`.
+
+**Verified in this session**
+
+| Spec claim | Evidence |
+|---|---|
+| `devel` = `353177b`, 0.4.2 unpublished, latest tags v0.4.0/v0.4.1 | `git ls-remote --tags`; `modelspell/_version.py` = 0.4.2 |
+| Baseline 183 + 4 tests pass | Rerun: Python 3.13.18, PyJWT 2.15.1, oauthlib 4.0.1, keyring 25.7.0, `MODELSPELL_REQUIRE_CHATGPT_EXTRA=1`: 183 passed; `test_release_workflow.py` 4 passed |
+| Cited line ranges | All match: `chatgpt.py` 79–128, 598–680, 726–780, 920–978, 1186–1288; `examples/chatgpt_plan.py` 29–50, 96–152; `ui/server.py` 62–128, 169–255, 826–841 |
+| UI retry gets `unknown_profile` | `index.html:432–437` reloads status only for `busy`. After a failure, `draft.account` stays null, so the page offers a new registration. `server.py:290–291` then refuses it with `unknown_profile`. A status reload would auto-select the single provisional registration (`server.py:240`) and show **Sign in again**. |
+| Failed first login leaves one signed-out provisional registration, in session mode too | `chatgpt.py:1252–1262` writes metadata before the exchange. In a synthetic run, each failing case left `list_profiles()` = 1 |
+| Initial audience is the issued client | Code: `chatgpt.py:1220` (`audience=client_id`). OpenAI's sign-in page (stored copy retrieved 12 Dec 2026) says to check the audience against the issued client ID. It does not mention `azp`. |
+| Only new registrations send `agent_name_hint`; state dir is bound to app name | `chatgpt.py:506–509`, `810–826` |
+| File-backed fake keyring and cross-process harness exist | `tests/chatgpt_fake.py:33–92`; `tests/test_chatgpt_auth.py:477–499` |
+| A manual browser recipe already exists | `DEVEL.md:446–456` ("ChatGPT UI acceptance") uses `FakeOpenAI` and `fake.browser()` |
+| The page loads no external resources | `index.html` holds only placeholder base URLs (line 200) |
+
+**Not verified:** the owner's proposed test division and the v3 UI guide (neither is in the repo); Python Playwright version and Python 3.13 compatibility; Playwright context routing of popup requests (documented behaviour, not run here).
+
+## 🟥 Material findings
+
+### M1 · 🟨 The main unknown can be resolved first, but the spec resolves it last
+
+**Evidence.**
+- The library already puts the failing check in `str(exc)` for `identity_invalid`, as a fixed message or a fixed exception class name (`chatgpt.py:1222–1237`).
+- The helper keeps only `type`, `reason`, `code` and `status` (`examples/chatgpt_plan.py:150–152`), and the UI maps the reason to one generic sentence (`server.py:80`).
+- A synthetic run against the baseline gave these messages:
+
+| Case | `str(exc)` at baseline |
+|---|---|
+| missing nonce | `ID token validation failed (MissingRequiredClaimError)` |
+| wrong audience | `… (InvalidAudienceError)` |
+| future `iat` | `… (ImmatureSignatureError)` |
+| expired | `… (ExpiredSignatureError)` |
+| wrong issuer | `… (InvalidIssuerError)` |
+| bad signature | `… (InvalidSignatureError)` |
+
+- The spec delays the live check twice: R5 says "Finish all independent offline work first" and §5 says "Exercise all independent offline paths before requesting live participation". Both contradict its own five-step item 4: "Reproduce the failed first login, safe diagnostic and same-registration retry before building the broader saved-session checks."
+
+**Why it matters.** Most of R2–R4 does not depend on the cause, but R1's vocabulary, the A01 cases and the release decision do. If the cause is provider-side (for example audience or `iat` behaviour on first issuance), R5 needs a security-reviewed contract change. That could change what gets built and whether 0.4.2 can ship. ADP universal safeguards: raise a blocker first when its resolution could change dependent work.
+
+**Smallest fix.** Make slice 1 the narrow diagnostic. Have the helper record `str(exc)` only when `reason == "identity_invalid"`, since every message on that path is fixed text plus a class name. Do not do this for other reasons: `token_exchange_failed` embeds provider-derived text (`chatgpt.py:1279`, `_http.py:225–227`). Then run V01 with owner authorization before R2–R4. Alternatively, the owner can run an equivalent 15-line public-API script against `353177b` today. Update R5 and §5 to match.
+
+**Owner decision.** Yes: authorize one live session-mode sign-in earlier (D1).
+
+### M2 · 🟨 The R1 vocabulary is larger than what the code can distinguish or the user can act on
+
+**Evidence.**
+- R1 defines 27 public values: 22 for `identity_invalid` and 5 for storage.
+- Tested on PyJWT 2.8.0 and 2.15.1, the floor and current versions of the declared range: a future `iat` and a future `nbf` raise the same `ImmatureSignatureError`. A non-integer `iat` raises `InvalidIssuedAtError`.
+- As a result, the explicit future-`iat` check at `chatgpt.py:1236` can only fire for a sub-second fractional `iat`.
+- Four different causes raise plain `ValueError` at `chatgpt.py:1207–1218`: algorithm, key list, key match and key size.
+- Many values share one recovery: the five `missing_*` claims and `token_invalid` all mean "provider or protocol fault, report it". The user-facing recovery splits only into: fetch keys failed (network), clock (expired / not yet valid), and everything else (retry, then report).
+
+**Why it matters.** This is a new public field on an exported error. Each value becomes a compatibility commitment for downstream apps. The spec also invites a mis-mapping. A01 lists "future issue time", and the obvious reading pairs that with `invalid_issued_at`, but PyJWT reports it as `ImmatureSignatureError`, so the right value is `token_not_yet_valid`.
+
+**Smallest fix.**
+- Keep the optional `diagnostic` field. It is small and has a valid downstream use.
+- Set each value at the raising branch, not from the exception message.
+- Keep only values where the recovery or the R5 decision differs: key fetch, key or signature rejection, issuer, audience/authorized party, nonce, expired, not yet valid, and malformed/other.
+- State that a future `iat` maps to `token_not_yet_valid`.
+- Keep the five storage values. They map to distinct actions and match the likely WSL2 cause (no session bus).
+
+**Owner decision.** Yes, because this is a public contract (D2).
+
+### M3 · 🟨 The "required browser check" would also gate every release, and the spec doesn't say so
+
+**Evidence.**
+- `release.yml` runs `tests: uses: ./.github/workflows/tests.yml` with `release: needs: tests`.
+- The spec says "Do not change `release.yml`".
+- The owner summary describes the step only as "a required browser check on one Ubuntu job".
+- The UI does not ship: the wheel contains only `modelspell` (`pyproject.toml`).
+
+**Why it matters.** Library publication would then depend on a Playwright driver and a Chromium download, and on a page that isn't shipped. Under ADP, an undisclosed material addition blocks handoff until it is resolved.
+
+**Smallest fix.** Say it in the decision: "the browser step runs in the release-called test workflow and must pass before publication". My preference is to accept that gate rather than add a second workflow. The HTTP UI tests already gate releases, the defect it catches is real, and re-running a flaky download is cheap. The alternative, a separate workflow that release doesn't call, adds machinery and lets the page regress silently on `main`. Also record the Playwright pin in one place that both CI and `DEVEL.md` reference.
+
+**Owner decision.** Yes, accept or isolate the gate (D3).
+
+### M4 · 🟨 A08 has no harness and mostly re-proves guards that already exist
+
+**Evidence.**
+- A08 requires client-side race scenarios: delayed reload, source/account/dialog change, sign-out, reload failure, a previous active account, and denial before registration.
+- pytest HTTP tests cannot observe JavaScript overwriting the draft.
+- R4.3 scopes the browser work to "one … Chromium exercise", which is A07.
+- `loadChatGPTStatus` already discards stale results through `request !== draft.statusRequest` and `viewingChatGPT(draft)` (`index.html:321`, `346`).
+- The R3 fix is essentially extending the reload at `index.html:436` from `busy` to every non-completed outcome, using the same guarded function.
+
+**Why it matters.** As written, an implementer will either grow the browser script into a JavaScript test suite or be unable to show A08.
+
+**Smallest fix.**
+- Assign A08 to the same browser script and cut it to two scenarios, both using route-level delay or failure of `/api/chatgpt/status`:
+  - A failed reload keeps the original diagnostic, offers a status retry, and cannot start a blind new registration.
+  - A dialog or account change during a delayed reload does not overwrite the current draft.
+- Treat the other cases as covered by the existing guards and the v3 regressions named in A08.
+
+**Owner decision.** No.
+
+### M5 · 🟨 `--sole-profile` and treating the profile ID as secret add surface the library contract doesn't need
+
+**Evidence.**
+- The library documents the profile ID as "a stable local identifier … neither a credential nor proof of authorization" (`_plan.py:30–32`).
+- The current helper prints it on every successful run (`examples/chatgpt_plan.py:117`), and its docstring does not count it as an account identifier.
+- After a failed first login the registration is still listable through the public API (verified above).
+- To work around not printing the ID, the spec adds `--sole-profile`, its mutual-exclusion rules, TTY-dependent display, `read -rs` in V02, and the zero/multiple-match refusals in A03.
+
+**Why it matters.** That is one flag, one selection rule and several tests that exist only to avoid printing a local random ID on the owner's own terminal.
+
+**Smallest fix.**
+- When a new-mode run ends after a registration exists, print the local registration ID or IDs on a non-JSON line, as the helper does today.
+- Keep `--profile-id` as the only selector, so V01 becomes two invocations or uses the printed ID.
+- Drop `--sole-profile`, the TTY gating and `read -rs`.
+- Keep the V05 rule that shared evidence omits identifiers.
+
+**Owner decision.** Minor: confirm that profile IDs are not sensitive locally (D4).
+
+## 🟪 Optional findings (defer by default)
+
+| ID | Finding | Evidence | Suggested handling |
+|---|---|---|---|
+| O1 | "Discovery" means two things: OIDC discovery in R1/A01 and the model catalog in R3/A04/A07 | Spec §1 row 1, R3 bullet 3, A04, A07 | Say "catalog" for `list_models` and keep "OIDC discovery" for the issuer metadata |
+| O2 | The session-mode label is accurate for credentials, but the registration metadata stays on disk: issued client, subject, and verified email and name after success | `chatgpt.py:1254–1256`, `1339–1342` write metadata in both modes | Add one clause to the R3 clarification |
+| O3 | The callback-text change is almost a no-op | `chatgpt.py:623` already says "Sign-in received. You can close this window and return to the application." | Drop it, or treat it as a copy edit |
+| O4 | "Never open a browser" (A02) doesn't fit the UI, which opens a loopback tab before server checks. A store that locks after construction fails inside that tab. | `index.html:384–410`; `chatgpt.py:941–945` | Reword to "never navigate to the provider" |
+| O5 | `--auth-only` on an already-ready registration is unspecified: reauthorize, which bumps the generation and may show consent, or refuse | R2 table and selection paragraph | State the behaviour. Refusing with a pointer to `--verify-saved` is the conservative default |
+| O6 | A transport failure fetching OIDC discovery during validation escapes as a non-auth `ModelSpellError`, because `chatgpt.py:1204` sits outside the `try` | `chatgpt.py:1203–1205` | Note that R2's transport catch handles it. No new diagnostic needed |
+| O7 | 0.4.2 is unpublished, so the new contract text could revise `docs/modelspell_0.4.2_chatgpt_plan_spec_v1.1.md` to v1.2 instead of adding an addendum linked from v9 | §5 deliverables; `.clinerules` rule 3 | Owner preference |
+
+## 🟨 Owner decisions requested in v2
+
+| ID | Decision | Reviewer default |
+|---|---|---|
+| D1 | Authorize one live session-mode sign-in after the narrow diagnostic slice (or now, with a baseline script) before R2–R4 | Yes. It is the cheapest way to settle R5 |
+| D2 | Size of the public `diagnostic` vocabulary | About 8 identity values plus 5 storage values, set per raising branch |
+| D3 | Whether the browser step gating releases is acceptable | Accept it, and state it explicitly |
+| D4 | Whether local profile IDs are sensitive | Not sensitive locally. Drop `--sole-profile` and keep IDs out of shared evidence |
+
+## 🟩 Retain as written
+
+All identity checks and the R5 stop rule for widening trust are retained, as are the §3 protected-asset table, the rollback text, the no-credentials-in-CI rule and the exit-code split. The same goes for rejecting an empty or missing saved directory before a manager is opened, because `ChatGPTAccounts` creates it (`chatgpt.py:764`). The A06 call budget (one catalog GET and five Responses POSTs) matches the helper's L02–L04 sequence.
+
+## Recommended next step
+
+`ADP REVISE SPEC: Verify docs/modelSpell_chatgpt_login_verification_v1_review.md.txt against devel 353177b and issue v2. Resolve M1–M5 and present D1–D4 for owner decision.`
+
+Intelligence: Deep. Reason: the changes are small, but M1 and M2 alter sequencing and a public contract.
