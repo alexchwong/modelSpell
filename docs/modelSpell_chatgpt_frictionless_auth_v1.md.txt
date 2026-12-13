@@ -1,0 +1,229 @@
+# 🟥 ModelSpell frictionless ChatGPT authentication on Linux and WSL2 · v1
+
+**ADP SPEC RISKY · ADP 1.2.4 · 13 December 2026 · Proposed for review**
+
+## 🟨 Owner summary
+
+**Choose “This session” or “Remember me” in the running UI.** Session login needs no credential manager. A new `[chatgpt-session]` extra installs just the authentication dependencies. Existing full installs and secure library defaults keep working.
+
+**Diagnose clock differences automatically.** Compare the browser and Linux clocks before sign-in and use the token exchange response for a second estimate where available. For a premature ID token, wait five seconds at most and validate it once more locally. Keep every trust check and the existing five-second tolerance.
+
+**Reuse applicable Cline and OpenClaw strategies.** Keep browser sign-in, one-time callbacks, account-bound reconnects and serialized renewal. Downstream apps get the same recovery through public APIs. Windows-native credential storage and alternative login flows are deferred.
+
+**Decisions for approval** cover the initial UI choice, separate in-memory and persistent accounts, and one local recheck. Require automated wheel, browser and failure tests. Real Linux and WSL2 sign-in and inference require separate authorization.
+
+## 🟦 1. Baseline and evidence
+
+**Target.** [alexchwong/modelSpell, devel at dab48a53859d15714be01777fcf696405f1dec4e](https://github.com/alexchwong/modelSpell/tree/dab48a53859d15714be01777fcf696405f1dec4e). This was also the remote branch tip at inspection. Version 0.4.2, observed remote 0.4.x tags through 0.4.1. Recheck publication before delivery.
+
+**Authority.** Preserve `docs/modelspell_v1_spec_v9.md`, the superseding ChatGPT component contract `docs/modelspell_0.4.2_chatgpt_plan_spec_v1.1.md` §§4–10, developer UI and downstream guide v3 as implemented, [login verification v1.1 at 6ffc51f](https://github.com/alexchwong/modelSpell/blob/6ffc51f0e76727d85fc3644e502d7bc2288f19dc/docs/modelSpell_chatgpt_login_verification_v1.1.md.txt), `docs/modelspell_chatgpt_login_diagnostics_amendment_v1.md`, the F1–F5 corrections at this baseline, `.clinerules` and `DEVEL.md`. This proposal replaces the UI's default secure initialization, single fixed storage mode and restart-only recovery. It adds an install option, advisory timing data and a limited exception to immediate failure on premature sign-in tokens. No migration or revision of trust policy.
+
+**Incident.** The owner installed `.[dev,chatgpt]` on WSL2. Selecting ChatGPT with the ordinary UI launch produced `secure_storage_unavailable · secret_service_unavailable`. The session bus was reachable but reported no running or activatable Secret Service. GNOME Keyring was absent. It is one possible implementation of the service. Launching with `--chatgpt-storage session` then reached `identity_invalid · token_not_yet_valid`. This proves the two failures occur at different stages. Either a future issued-at time (`iat`) or a not-before time (`nbf`) can produce this diagnostic. Actual offset, responsible machine, token field and cause on that host remain unknown. Consent, callback receipt and local authentication are separate outcomes.
+
+| Inspected baseline | Design consequence |
+|---|---|
+| `pyproject.toml:16–18`, `modelspell/chatgpt.py:66–136,765–821,959–984` | The full extra installs storage clients. Session already uses a separate memory store, and the manager filters registrations by mode. Reuse both. |
+| `ui/server.py` ChatGPTUI, UIServer and Handler, `ui/index.html` draft, login, polling, Save and Send | The process currently holds one manager. A mutable global mode could send a request from a different account than the one saved. |
+| `modelspell/chatgpt.py` SignInAttempt, _send_form, _validate_id_token, _complete_sign_in and _renew | The callback event is already set during validation. The caller timeout and the lock deadline are separate from the five-minute attempt. Renewal can consume a secret and carries different failure semantics. |
+| `tests/test_package.py`, `tests/conftest.py`, `scripts/build_release.py`, `scripts/smoke_installed_chatgpt.py` | The full-extra fixtures require keyring and the installed smoke injects a fake keyring. A true minimal installation needs separate evidence. |
+
+**Checks during design.** On Linux with Python 3.13, installed the baseline wheel with only oauthlib 4.0.1 and PyJWT[crypto] 2.15.1 plus their dependencies in a fresh virtual environment. Verified absence of keyring, secretstorage and jeepney. With generated signatures, a loopback exchange and public APIs, session status became ready, reopening yielded signed out, and secure setup reported missing storage dependencies. Zero plan traffic. This tested the proposed dependency set manually. The new extra still needs implementation.
+
+With a controlled clock and the existing validator, a synthetic ID token issued five seconds ahead passed. At eight seconds ahead, either time claim failed initially and the same token passed four simulated seconds later. A not-before time 100 seconds ahead still failed. This demonstrates local revalidation feasibility. It provides no measurement of the owner's WSL2 clock.
+
+## 🟦 2. Cline and OpenClaw decisions
+
+Use the following inspected upstream implementations as references. Keep authentication inside ModelSpell and use the caller's own stable app name and private state. No upstream runtime dependency.
+
+| Source and strategy | ModelSpell decision |
+|---|---|
+| [Cline SDK Codex OAuth, e75f316](https://github.com/cline/cline/blob/e75f316da78292d15add2865b89eec8503f24b55/sdk/packages/core/src/auth/codex.ts#L299-L390) binds a local listener before handing off, reports bind failure early and closes the listener on exit. [VS Code integration](https://github.com/cline/cline/blob/e75f316da78292d15add2865b89eec8503f24b55/apps/vscode/src/integrations/openai-codex/oauth.ts#L495-L568) delegates secrets to host storage and shares an in-flight refresh. | Retain bind-before-launch, S256 PKCE, state and cleanup. Make callback setup failures actionable. Let the host choose storage explicitly. Preserve per-registration thread and process serialization, including rereading an already-rotated record. |
+| [Cline's Codex configuration](https://github.com/cline/cline/blob/e75f316da78292d15add2865b89eec8503f24b55/sdk/packages/core/src/auth/codex.ts#L27-L35) and [route](https://github.com/cline/cline/blob/e75f316da78292d15add2865b89eec8503f24b55/sdk/packages/llms/src/providers/builtins.ts#L1168-L1191) use a registered port, different OAuth endpoints and a Codex backend. | Those client settings are specific to Codex. Exclude borrowed client identities, fixed port 1455, pasted codes or redirects, forced refresh, credential import and backend changes. The reported callback already succeeded. |
+| [OpenClaw SIWC constants, 9c96fe8](https://github.com/openclaw/openclaw/blob/9c96fe8872094d1c351419ca2e80bfba0294d99a/extensions/openai/token-sharing.ts) and [authorization](https://github.com/openclaw/openclaw/blob/9c96fe8872094d1c351419ca2e80bfba0294d99a/extensions/openai/token-sharing-oauth.runtime.ts#L294-L369) use dynamic registration, a free loopback port, PKCE, nonce and an issued client for reconnect. [Completion](https://github.com/openclaw/openclaw/blob/9c96fe8872094d1c351419ca2e80bfba0294d99a/extensions/openai/token-sharing-oauth.runtime.ts#L433-L525) checks ownership and distinguishes identity-only from plan access. | Use this matching Sign in with ChatGPT strategy. Preserve ModelSpell's existing issued-client audience, host binding, exact redirect, provisional retry and grant checks. Make the result clear in the originating UI. Keep the receipt-only callback because the public manager may start waiting after the browser returns. |
+| [OpenClaw profile storage](https://github.com/openclaw/openclaw/blob/9c96fe8872094d1c351419ca2e80bfba0294d99a/docs/concepts/oauth.md#L75-L99) belongs to its agent runtime. Its [grant handling](https://github.com/openclaw/openclaw/blob/9c96fe8872094d1c351419ca2e80bfba0294d99a/extensions/openai/token-sharing-oauth.runtime.ts#L194-L243) also accounts for historical permissions. | Use explicit profile selection, actual returned grants and atomic rotation. External profile databases, legacy scope aliases, extra accounts, credential sharing and provider-specific changes to ModelSpell's current grant contract fall outside this fix. |
+| [OpenClaw's verifier](https://github.com/openclaw/openclaw/blob/9c96fe8872094d1c351419ca2e80bfba0294d99a/extensions/openai/token-sharing-oauth.runtime.ts#L126-L153) requires `iat` and passes no `maxTokenAge`. Its [pinned jose 6.2.18](https://github.com/openclaw/openclaw/blob/9c96fe8872094d1c351419ca2e80bfba0294d99a/extensions/openai/package.json#L12) checks `nbf` independently and places its future-`iat` comparison under `maxTokenAge`. [Validator source](https://github.com/panva/jose/blob/v6.2.18/src/lib/jwt_claims_set.ts#L219-L267) | Keep PyJWT's future-`iat` check and ModelSpell's explicit local check. Dropping either to imitate a different validator would weaken the approved policy. The bounded wait in R4 is a ModelSpell design choice. |
+
+The public [OpenAI sign-in](https://developers.openai.com/siwc/token-sharing-open-source/sign-in) and [token reference](https://developers.openai.com/siwc/token-sharing-open-source/token-reference) pages returned HTTP 403 through this environment's proxy. The pinned project contract governs this proposal. Any change to provider protocol or trust requires primary-source verification and explicit review.
+
+### Five-step audit
+
+1. **Question.** A user trying session login needs browser authorization, an accurate enough clock and private registration state. Persistent credential infrastructure serves a separate choice.
+2. **Delete.** Remove the mandatory relaunch and generic package-install advice for known service failures. Exclude a new OAuth stack, host shell commands, clipboard handoff, background renewals, new time service and silent storage changes.
+3. **Simplify.** Share one UI coordinator, existing immutable-mode managers and the original validator. Reuse dates on existing responses.
+4. **Accelerate.** First prove the clean minimal install and UI choice. Independently exercise the time boundary with generated tokens and deterministic time. Join the paths in Chromium.
+5. **Automate.** Extend the existing offline suite, installed-wheel smoke and browser job. Reserve real consent and plan use for authorized hosts.
+
+## 🟨 3. Proposed decisions and boundaries
+
+Approval of this exact revision adopts D1–D3. These decisions change the prior UI and sign-in behavior and need review before implementation.
+
+- **D1 · Installation and choice.** Add the minimal extra. An unflagged UI presents both choices before loading accounts. A launch flag initializes the selection. The Python API and trial CLI keep their secure defaults.
+- **D2 · Account lifetime.** Keep at most one lazy manager per mode per UI process. Changing the draft leaves the saved connection and other mode's credentials intact. Explicit sign-out targets the selected registration. Session secrets can remain in memory until sign-out or shutdown.
+- **D3 · Time.** Allow one interruptible five-second local wait on interactive sign-in and one fresh full validation using the same token and key. Include initial sign-in, returning sign-in and explicit reconsent. Keep refresh, catalog and inference outside this exception. Time estimates only guide the user.
+
+Defer native Windows storage, a WSL-to-Windows credential bridge, file-backed secret stores, clock or service administration, device login, new provider routes, extra account-management UI and changes inside downstream applications. Keep all existing provider, packaging and release protections except for the explicit additions below.
+
+## 🟦 4. Requirements
+
+### R1 · Install only what the selected mode requires
+
+Add `modelSpell[chatgpt-session]` in `pyproject.toml` with `oauthlib>=3.2.2,<5` and `PyJWT[crypto]>=2.8,<3`. Keep `[chatgpt]` compatible with both modes and its current dependency ranges. Keep the base install dependency-free. Preserve lazy imports. Session operations, including renewal, sign-out and cleanup, work without importing keyring, secretstorage or jeepney, probing a session bus, checking an external manager or needing a desktop keychain.
+
+Private Linux filesystem metadata and POSIX locking remain required. Explain in setup instructions that application, host, registration and issued-client data can persist, including verified subject and available account details. No token, verifier, nonce or callback material may be persisted in session mode. Closing the manager clears in-memory credentials and leaves remote consent intact.
+
+Document the secure prerequisites at the install instructions for users, developers and downstream packagers. The full extra supplies Python clients. Persistent use also needs a user D-Bus session, an available Linux Secret Service implementation and an unlocked collection. GNOME Keyring is one example. Keep storage-specific failures separate from missing OAuth/JWT support and unsafe directories.
+
+### R2 · Choose storage without restarting
+
+1. In `ui/index.html`, entering **ChatGPT subscription** with no saved ChatGPT connection, initial flag or current choice presents two accessible controls. **This session** explains memory lifetime and metadata. **Remember me** explains Linux Secret Service. No manager initialization, storage probe, catalog or browser launch merely to display this choice. The startup line describes the choice or explicit initial mode. First use of the unflagged UI requires a selection even with a previously saved secure registration. A new process retains no UI preference. An existing saved ChatGPT connection takes precedence when reopening its settings.
+2. Selecting a mode loads only that mode's status. Explicit `--chatgpt-storage session|secure` sets the initial choice and remains switchable. Keep `--chatgpt-state-dir` server-owned. On a secure error, show one accurate action for the fixed diagnostic, **Retry secure storage** and **Use this session**. A status-only storage failure gets the same choices without guessing a lock. Retry reads status again and can recreate a failed construction. Both switches require a click, never installation, relaunch, implicit consent or downgrade. A shared configuration error stays visible if it also blocks session use.
+3. Use the existing stable UI app name and private directory. Show only profiles for the selected mode. Explain that a different mode can require its own authorization. Never copy credentials, rebind a registration or use a hidden profile from the other mode. Retain sole-registration reuse, multiple-profile choice, explicit first sign-in with an empty list, **Sign in again** on the same issued client and explicit **Grant access** after identity-only. A profile-less start with existing registrations in that mode stays forbidden.
+4. Keep the protected local POST, exact origin check, isolated 303 navigation, no referrer, one listener and one live sign-in across the process. Bind before launch. A listener bind failure yields safe local guidance and releases the worker slot. Never echo an exception or print a launch URL in diagnostics. Keep the receipt page and distinguish **Waiting for browser**, **Checking sign-in**, **Checking token time**, verified identity, plan grant and catalog results in the UI. Preserve failure reconciliation, **Retry status**, cancellation and reopening a pending attempt. Auto-list only for the current authorized selection under existing rules. Only **Save** changes the active connection. Only **Send** authorizes a new model request.
+
+### R3 · Enforce storage and account ownership on the server
+
+- Extend the existing `ChatGPTUI` in `ui/server.py`. Own up to two managers, created on demand with the existing public constructor. Synchronize initialization per mode. A failed initialization is retryable. Never hold the shared UI lock during D-Bus, network, filesystem waits or worker joins. A manager constructed after shutdown must be closed. Close both managers on exit.
+- Give each ChatGPT draft an explicit storage value. Carry it through authenticated status, login form, reopen, poll, cancel, model listing, Save and sign-out requests and their responses. Update the exact form allowlist and validation. Reject missing, repeated, invalid or conflicting values on mode-bound operations before side effects. Keep unrelated provider routes compatible. Return initial and saved mode separately in state. Treat a stale page using the previous private UI protocol as needing reload.
+- Resolve each profile with the selected manager's public APIs. Bind attempt ID, mode and intended profile together. Scope revisions, sign-out, cleanup and in-flight request bookkeeping by mode and registration. Reserve the single attempt before slow operations. A second tab cannot redirect, reopen or cancel the wrong transaction. A busy response may identify that a login is active without exposing the other mode's account data.
+- Disable switching while the current draft is starting, waiting, validating, reconciling, saving or signing out. Keep Cancel and the required failure recovery actions usable. Once an operation is terminal, a failed status reload must still allow leaving the mode safely while blocking a blind start there. Returning to a mode reconciles its current status and any active attempt first. Match every async result against the dialog, source, mode, profile, attempt and relevant request revision. A switch clears draft account, model, notices and pending loads. A late response cannot overwrite a newer choice or issue an automatic request for it.
+- Save one coherent binding of mode, manager-owned handle, selected model and fresh connection ID. Check the registration revision again at commit. Preserve the existing connection ID check for Send and require its saved handle. Refuse browser overrides of storage, identity, endpoint or billing on completion. A settings draft cannot redirect an in-flight call. Stop remains bound to its request. Sign-out fences only the matching registration, including racing Save, refresh and dispatch. Preserve local clearing, restart safety and remote revocation outcomes separately.
+- Switching storage has no sign-out effect. Clearly label saved and draft modes when they differ. Closing settings without Save preserves the previous connection. Credentials in the other mode remain individually accessible by returning to that mode. After UI shutdown and restart, session registrations can be listed but require fresh login. Secure registrations can be resumed after selecting secure storage. Continue to require model selection after restart.
+
+### R4 · Diagnose time and recover in the original transaction
+
+**Two independent observations.** Compute these automatically. Use the existing response dates and local timing only. No external clock lookup, PowerShell, shell command, server-time substitution or extra provider request.
+
+| Observation | Measurement and use |
+|---|---|
+| Browser vs Linux, before authorization | When loading the selected mode's authenticated, uncached status, bracket the request in the browser and read the local UI server's HTTP Date. Surface a clear discrepancy before the sign-in action, including on WSL2 with a Windows browser. Refresh on subsequent status loads. The browser's clock can share the Linux error. Never assume Windows or WSL based on a difference. |
+| Linux vs token service, during authorized exchange | Bracket the existing authorization-code POST in the library. Sample the single HTTP Date from its successful HTTPS response before closing it. Associate only the derived estimate with that attempt. This works for CLI and downstream callers without a browser application. Never consume a claim to infer system time. |
+
+Use whole UTC seconds, independent of time zone. Given local wall times `s` and `e` at send and receipt, and a remote whole-second HTTP date `d`, conservatively bound remote minus local by `[d - e - 1, d - s + 1]`. If the interval crosses zero report 0, otherwise truncate the endpoint nearer zero toward zero. Clamp to ±3600 and label saturation as “at least one hour”. Positive means the reference is ahead. For the browser comparison, invert the result to report browser minus Linux. A positive reported value therefore always means Linux appears behind the named reference. Show differences whose conservative magnitude exceeds five seconds. For example, “Linux appears about 18 seconds behind this browser. Check time synchronization before signing in.” Keep the notice separate from the original sign-in diagnostic. Zero means no clear difference.
+
+Missing, malformed, duplicate, cached or ambiguous dates, a negative duration, a monotonic round trip above two seconds or a wall/monotonic duration disagreement above one second give an unavailable estimate. Use monotonic durations on each side, including the browser's performance timer. Do not persist samples or serialize raw dates. Keep conflicting estimates separately labelled. A local status error, missing header or advisory parsing failure must never skip validation, induce an extra exchange or mask the original outcome.
+
+If a significant gap appears, show the direction, approximate magnitude and a local corrective action. For WSL2 suggest checking Windows time synchronization and comparing Windows UTC with Linux UTC, then refreshing status after correction. For Linux suggest checking system time synchronization. Leave sign-in an explicit choice. If there is no reliable gap, report that the token is premature relative to Linux and that the cause is uncertain. Avoid claiming which clock or which claim failed. Do not auto-adjust clocks, restart WSL or loop through consent.
+
+**Bounded recovery.** Implement within the public sign-in path used by `SignInAttempt.wait()`, after the ordinary single code exchange. Split trusted key acquisition from the repeatable verification step. Follow this sequence.
+
+1. Use the same trusted OIDC discovery, JWKS selection and RS256 key checks. Run ordinary signature and claim verification. Only the existing `identity_invalid / token_not_yet_valid` outcome from the validator's immature-signature exception or the explicit future-`iat` check qualifies. Earlier checks may have stopped before issuer, audience, nonce or subject binding. A time error never establishes a trusted identity.
+2. If the original attempt is live and there is sufficient time, schedule **one five-second pause** measured monotonically. Use the earliest of the existing five-minute attempt expiry, the caller's original wait deadline and the remaining sign-in operation deadline. Carry these deadlines forward, never reset them for the recheck. With insufficient budget, return the original premature failure immediately unless cancellation, expiry or timeout already owns the outcome. The new delay does not redefine ordinary callback or transport timeouts. No pause for other validation errors.
+3. Wait interruptibly outside all UI, registration and store locks. The existing callback event is already set. Use a cancellation-aware wait that also observes attempt cancellation, manager close, caller cancellation and expiry. Never use the callback event as the delay. Check at least every 100 ms or wake directly. Cancel and expiry win before commit. On a material wall-clock jump during the pause, stop and report a safe time failure. Use the same one-second duration discrepancy threshold. A scheduled wake after a deadline cannot commit.
+4. Run the complete signature and claim validation once more on the identical in-memory token, already selected trusted key and original expected values, with fresh current UTC and the same five-second leeway. No second callback, code redemption, key retrieval, discovery, grant request or browser launch. Preserve required claims, expiry, `iat`, `nbf`, exact issued-client audience, existing authorized-party rule, nonce and subject binding, session reference and every other original check. No decoding unverified payloads for branching, relaxed options, fabricated current time or combined ten-second leeway.
+5. Return the final specific refusal if revalidation fails. A successful check still requires the original live attempt, unchanged registration generation and invalidation fence, valid manager, grant evaluation, local commit and current status. Recheck cancellation and deadlines after waiting and after acquiring the commit lock. Reject a response whose access lifetime elapsed during recovery. Keep expiry anchored to exchange, never add the pause to token lifetime. Preserve provisional registration and previous usable bindings on a failed validation.
+6. **Refresh is excluded.** A potentially consumed refresh with an unusable successor still yields `renewal_uncertain` immediately, with no resend or old-secret restoration. Keep normal due-time renewal, minimum refresh time, reduced grants, quarantine, sign-out fencing and pre-send recovery. No catalog, model or tool retries.
+
+### R5 · Public API and downstream integration
+
+Keep `ChatGPTAccounts(app_name, *, state_dir, storage="secure")` and its public profile, status, consent, sign-out and close operations. Give callers the recovery automatically. Add two read-only, thread-safe properties on the existing public `SignInAttempt`, usable during and after `wait()` including errors.
+
+| Property | Contract |
+|---|---|
+| `clock_offset_seconds: int \| None` | Token service minus Linux estimate per R4, or None before or without a usable sample. |
+| `time_recheck: str` | `not_run` initially, `waiting` during the single pause, `rechecked` once the second validation starts, `interrupted` if the pause ends without a second validation. These describe progress only. |
+
+Retain existing attempt states, exception hierarchy, reasons, fixed diagnostic pairs, exports and `ChatGPTStatus` shape. A timing value never authorizes access. Preserve useful derived fields when clearing transaction secrets. No library callback for browser time, credential export, global account, custom issuer, mock setting or trust override.
+
+- In the UI, propagate bounded safe timing information through authorized attempt status. Preserve the final observation when the worker clears its attempt object. Keep the original diagnostic through failed reconciliation. Use accessible progress and actions. Show successful recovery without requiring a second click.
+- In `examples/chatgpt_plan.py`, keep the full flags, legacy behavior, flushed progress, private-terminal restrictions, opt-in budget, exit codes and one final summary. Include optional safe `clock_offset_seconds` and `time_recheck` evidence on interactive sign-in results, including failure, without replacing the original reason. Accept only bounded integers excluding booleans and known states. Saved verification remains secure, noninteractive and subject to the original catalog and inference permissions. Missing timing evidence never changes pass/fail.
+- In `docs/dependency_integration.md` supply runnable downstream examples for both extras and stable app-specific private state. Show separate lazy managers by mode, selected-profile lookup, explicit new versus returning login, worker progress, cancellation, time guidance, identity-only reconsent, listing after grant, explicit Send, sign-out and shutdown. Use only public APIs, link the concrete UI and CLI reference code, and demonstrate an independently named app. Existing app names and directories stay bound. Keep `modelSpell trial` and `modelSpell developer UI`. The provider controls its displayed consent name.
+
+## 🟥 5. Risk and recovery
+
+| Boundary and impact | Required protection and safe failure |
+|---|---|
+| Install and OS store | A clean WSL2 install must reach session sign-in. Only explicit secure use may touch Secret Service. Refuse locked, missing or unqualified storage with a safe action. No plaintext fallback, automatic unlocking, installation or cross-mode migration. |
+| Browser, local server and provider | Retain authenticated loopback, fixed HTTPS destinations, redirect refusal at credential endpoints, exact callback host/path/state, nonce, PKCE, one-use code and no opener or referrer. Unsafe callback, duplicate or stale attempt cannot issue another exchange. |
+| Clocks and local validation | Treat browser and response dates as advisory, including on disagreement or proxy interference. A bad date can affect advice only. Only a current successful full validation may commit credentials. |
+| Accounts, grants and plan usage | Preserve app, host, mode, profile, subject and generation boundaries. Session choice can lead to separate remote consent. Keep identity-only separate from plan readiness. Preserve exact model choice, Stop, no billing fallback and the audited F1–F5 behavior. |
+| Logs, UI and test artifacts | Allowlist messages and timing fields. Keep identifiers on existing private selection surfaces only. No tokens, claims, URLs, codes, cookies, raw headers, secrets or provider text in diagnostics, screenshots, traces or CI evidence. |
+
+**Blast radius.** Packaging, public attempt behavior and verification affect every downstream ChatGPT caller. UI draft changes affect all tabs of a developer server. Keep unrelated providers and base installs isolated.
+
+**Rollback.** Stop new sign-ins, cancel attempts and close managers. Restore the previous reviewed code through normal version control before publication, or issue a new corrective version afterward. Users of the minimal extra reverting to the previous release need its full extra and explicit session flag for the previous UI. Keep existing registration metadata, invalidation markers and secure records intact. Never restore a previous refresh token. If cleanup is requested, sign out the selected registration in its own mode before closing, verify all three cleanup outcomes and retry incomplete cleanup. For unconfirmed remote revocation or a grant without local credentials, use [ChatGPT access management](https://chatgpt.com/settings/usage). Reverting code cannot undo remote grants or prior plan usage.
+
+## 🟩 6. Acceptance contract for implementation
+
+These are required future checks. Use generated signatures, disposable private directories, invented accounts and loopback services. Preserve the real parser, callback, exchange, key verification and storage decisions. Use private test seams for transport and time. Keep wall time, monotonic deadlines and the JWT validator's time consistent under deterministic simulation. Never change the host clock for a test.
+
+| ID | Exercise | Observable result |
+|---|---|---|
+| A01 · R1 | Build the committed wheel. In separate clean environments install base, `[chatgpt-session]` and `[chatgpt]`. Run the session case without the storage packages, with imports and D-Bus access forbidden. Test the full extra with unavailable, locked and working fake stores. | Base remains inert. Minimal mode completes real loopback sign-in, plan listing, due renewal, sign-out and close. A separate close/reopen test keeps registration metadata and loses credentials. Secure selection explains the missing dependency. No secret appears on disk in session mode. Full secure restart succeeds. |
+| A02 · R1–R3 | Start the real UI without flags in the minimal environment. Test ordinary full install on a bus with no Secret Service, flags in both directions, private override, failure before manager creation and lock after selection. | Initial choices render before a store call. One explicit click enables session login in the same process. Failed secure selection never opens provider authorization. Retry after recovery works. Session never probes the store. No private path in guidance. |
+| A03 · R2–R3 | Use both modes in one process with zero, one and multiple registrations. Save secure, switch draft, cancel settings, then save session. Reverse. Restart. Try mismatched mode/profile, stale Save and Send, duplicate starts and wrong-mode reopen/cancel/sign-out from two tabs. | Each mode lists its own profiles. One active listener and waiter. Draft switches cannot replace a saved connection. Exactly the intended bearer and model on an explicit synthetic Send. No cross-account dispatch, silent reconsent, cleanup or secret migration. |
+| A04 · R2–R3 | Extend `scripts/check_chatgpt_browser.py` with both choices, unavailable persistence, mode changes during an outstanding catalog/status, failure reconciliation, consent and sign-out. Retain v3 lifecycle, A07/A08 and F5 scenarios with updated in-page recovery. | Genuine callbacks, isolated popup, no referrer, visible progress, original notice and same-registration retry. Newer draft and saved state survive late work. Busy controls remain disabled until safe. Test previous-model removal, Save, stream, Stop, restart and independent cleanup outcomes. |
+| A05 · R4 | Simulate browser ahead and behind, service ahead and behind, agreement, disagreement, threshold, saturation, missing, duplicate, malformed, cached and slow dates, and wall-clock steps. Include manager setup failure, absent browser and CLI. | Correct source, direction, conservative seconds and unknown handling. Large gaps visible before UI authorization when locally detectable. Altering the references alone never changes authentication, triggers login or generates provider traffic. |
+| A06 · R4–R5 | Test independently signed tokens at fixed integral time with each of `iat` and `nbf` at +5, +8 and +100 seconds. Cover new, returning, identity-only and explicit reconsent paths. | +5 succeeds immediately. +8 fails first and succeeds once after five simulated seconds. +100 fails twice and ends `identity_invalid / token_not_yet_valid`. Exactly one token POST per attempt. Key and discovery counts equal the ordinary path. One commit on success, none on failure. No extra consent or plan request. |
+| A07 · R4 | Test wrong signature, issuer, bootstrap-only audience, multiple audiences with wrong authorized party, invalid nonce, malformed dates, changed subject, expired token and invalid discovery. Combine premature time with another invalid claim, including expiry during the pause. | Only a genuine premature verdict can start the pause. A later failing check always prevents commit. No new trust options. Returning refusal preserves the old usable account. A provisional registration remains retryable. |
+| A08 · R3–R4 | Race both cancel mechanisms, caller timeout, original expiry, shutdown, wall-clock jump, sign-out, changed generation and competing process commit against the pause and final commit. Test insufficient budget and a delayed wake. Force premature identity during a consumed refresh. | No stale authorization, extra wait, lock starvation, token replay, leaked listener or worker. No extension of token lifetime. Cancellation is responsive. Refresh immediately reports uncertainty and stays fenced on reopen. Existing pre-send, terminal, reduced-grant and quarantine tests pass. |
+| A09 · R5 | Exercise the real CLI, UI and installed downstream examples. Check advisory properties during and after success, refusal and interruption. Use different app names, missing packages and wrong-app state. Include sentinel secrets, reflected slugs, ambiguous JSON and untrusted headers. | Public API only. Safe JSON and browser output. Old constructor and error handling work. A successful recovery still needs a grant. Auth-only does zero catalog or inference calls. Saved verification retains its one-catalog and five-POST ceilings and stops on first failure. F1–F5 stay covered. |
+| A10 · All | Execute the commands below, inspect workflow conditions and actual available CI results. | Linux full suite and wheel smokes pass on both versions. macOS base and existing release checks remain. Only the existing Ubuntu 3.13 PR/devel job runs Chromium. Missing required coverage is reported explicitly. |
+
+### Offline commands and automation
+
+On Linux Python 3.10 and 3.13, in separate clean checkouts or virtual environments, run the following after implementation. Put new regression cases in the named suites or extend the targeted command. Retain the full-extra fixture gate. Exercise the minimum PyJWT 2.8.0 and the current supported version in separate environments for timing and adjacent negative tests.
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev,chatgpt]'
+export MODELSPELL_REQUIRE_CHATGPT_EXTRA=1
+.venv/bin/python -m pytest -q -m 'not live' tests/test_chatgpt_preflight.py tests/test_chatgpt_auth.py tests/test_chatgpt_route.py tests/test_chatgpt_verification.py tests/test_ui_chatgpt.py tests/test_package.py tests/test_release_workflow.py
+.venv/bin/python -m pytest -m 'not live'
+.venv/bin/python scripts/build_release.py --smoke --smoke-extra
+```
+
+Extend `--smoke-extra` to exercise the minimal extra in its own fresh environment alongside the existing full smoke. Use isolated Python outside the checkout and verify installed import location, package metadata, absence of the storage stack and the A01 behavior. The builder exports committed source. Verify the tested source tree equals the candidate. Record SHA, wheel SHA-256, dependencies, platform, results and gaps. Inspect the final diff and repeat affected checks after fixes.
+
+On the existing Ubuntu 3.13 browser job use the current pin and commands. A provisioned local browser can use the existing `--chromium` option. Keep the actual UI and callback, browser-context interception before navigation, exact synthetic destination and failure on unexpected destinations. Install the synthetic backend before any account work. No owner state, live service, HAR, trace or real time adjustment. Bound waits by observable state and release all resources on failure.
+
+```bash
+.venv/bin/python -m pip install -r scripts/requirements-chatgpt-browser.txt
+.venv/bin/python -m playwright install --with-deps --no-shell chromium
+.venv/bin/python scripts/check_chatgpt_browser.py
+```
+
+### 🟨 Host acceptance after separate authorization
+
+Finish independent automation first. Keep the owner in control of consent, MFA, system changes and account cleanup. Get separate scope for new registration versus reuse, catalog and any inference. A UI login with plan permission can automatically list models. Use CLI auth-only when catalog access is outside the authorization. Never infer that prior consent authorizes another attempt.
+
+**V01 · Linux and Windows 11 with WSL2.** On each host use the matching checkout and a clean Python environment. First test the ordinary UI launch and explicit **This session** choice without a credential manager. Use private state under the Linux filesystem. In WSL2 use the Windows browser. This example uses a fresh directory for the UI and requires permission for a new registration before sign-in.
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e '.[dev,chatgpt-session]'
+unset OPENAI_API_KEY OPENROUTER_API_KEY
+trial_config="$(mktemp -d)" &&
+XDG_CONFIG_HOME="$trial_config" python -u -m ui
+```
+
+Expect a local launch, a storage choice in ChatGPT settings and the browser/Linux comparison. If a discrepancy is reported, compare `date -u` with Windows PowerShell `[DateTime]::UtcNow` where applicable. Correct system time only under owner control. Observe any automatic recheck, identity, grant and catalog separately. Stop before Send without inference authorization. Restart with the same private configuration root and verify session credentials are gone. Exercise the original failed UI registration separately under its original directory and session mode if authorized. Keep new and returning outcomes distinct. Avoid sharing launch URLs or private IDs.
+
+**V02 · Installed library and persistent mode.** On each host compare the candidate digest and use the same verified wheel with the specified extra in a clean non-editable environment. Run from the matching checkout with the wheel environment active. For an authorized fresh session trial use the following, where `wheel` is the absolute file path.
+
+```bash
+sha256sum "${wheel:?Set the candidate wheel path}"
+```
+
+Use the following commands after confirming the digest.
+
+```bash
+python -m pip install "${wheel}[chatgpt-session]"
+python -I -c 'import modelspell,sys,pathlib; assert pathlib.Path(modelspell.__file__).resolve().is_relative_to(pathlib.Path(sys.prefix).resolve()); print(modelspell.__version__)'
+unset OPENAI_API_KEY OPENROUTER_API_KEY
+trial_dir="$(mktemp -d)" &&
+python -u examples/chatgpt_plan.py --state-dir "$trial_dir" --storage session --auth-only
+```
+
+Expect the environment record, one browser transaction and a final safe result, with zero plan requests. Use `--profile-id ID` privately on the correct original CLI directory for a separately authorized returning attempt. In a separate full-extra install, test **Remember me** and secure restart where available. With an unavailable store verify in-page recovery and record persistence blocked. Preserve the existing secure CLI two-process, sign-out and returning-login procedures in `DEVEL.md`. Session success cannot qualify secure persistence.
+
+**V03 · Usage and release evidence.** With separate inference authorization use the existing `DEVEL.md` L01–L06 and UI walkthrough, including exact model, Save, Send, tool continuation, streaming, Stop and cleanup. Record sanitized host, storage, initial/returning, candidate, browser, dependencies, offset estimates, recheck outcome and stage results. Do not manufacture live clock skew, token expiry or plan exhaustion. A naturally unobserved recheck remains unobserved. Keep blocked, failed, inconclusive and unrun outcomes distinct. Only a passing affected host path resolves the reported incident.
+
+## 🟦 7. Deliverables and handoff
+
+- **Library and packaging.** Update `pyproject.toml`, `modelspell/chatgpt.py` and only directly required internal transport code. Keep base imports inert. Extend the focused ChatGPT contract amendment linked from v9, record decisions in `docs/modelspell_design_history.md`, cover public behavior and prerequisites in `README.md` and follow the single user-visible NEWS bullet limit of 20 words under the appropriate unreleased version.
+- **Clients and consumers.** Update `ui/server.py`, `ui/index.html`, `examples/chatgpt_plan.py`, `DEVEL.md`, `docs/dependency_integration.md` and the affected evidence notes in `tests/fixtures/README.md`. Replace obsolete restart-only advice. Keep user examples, approved names and usage boundaries consistent. Verify commands, links and installed examples.
+- **Tests.** Extend the existing auth, CLI, route, package, HTTP and Chromium coverage, installed smokes and associated fixture or workflow assertions. Reuse the same CI matrix, release workflow, permissions and offline/live categories. Include concise A01–A10 and available V01–V03 evidence.
+- **Gates.** Independent risky spec review, revision and owner approval precede implementation. Use an isolated checkout from the verified baseline, inspect drift, self-check the actual diff and arrange a fresh risky implementation audit. Work on `devel` under repository rules. A known ModelSpell failure blocks release until fixed and retested. Record unavailable host/backend coverage and withhold the affected qualification. Reuse valid live evidence only for identical library payloads. Compare candidate and published hashes before claiming identity. A merge to main can publish. No downstream certification gate.
+
+This document proposes scope only. Implementation, commits, remote publication, live use and system changes require their respective authorizations.
