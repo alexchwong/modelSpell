@@ -857,12 +857,21 @@ def _read_reference(fd: int) -> ConnectionRef | None:
     return ConnectionRef(doc["storage"], doc["profile_id"], doc["generation"], doc["model"])
 
 
+def _validate_manifest(doc: Any, app_name: str) -> str:
+    if not isinstance(doc, dict) or type(doc.get("schema")) is not int or doc["schema"] != _SCHEMA:
+        raise ConfigError("unknown modelSpell ChatGPT state schema; refusing to change it")
+    if doc.get("app_name") != app_name:
+        raise ConfigError("state_dir belongs to application with a different name")
+    host = doc.get("host_id")
+    if not isinstance(host, str) or not re.fullmatch(r"urn:uuid:[0-9a-f-]{36}", host):
+        raise ConfigError("state_dir has an invalid host identifier")
+    return host
+
+
 def _check_preference_owner(path: Path, app_name: str) -> None:
     with _private_directory(path / "modelspell-chatgpt") as root:
         manifest = _read_json_file(Path("manifest.json"), directory=root)
-    if (not isinstance(manifest, dict) or manifest.get("schema") != _SCHEMA
-            or manifest.get("app_name") != app_name):
-        raise ConfigError("The state directory belongs to a different application or schema")
+    _validate_manifest(manifest, app_name)
 
 
 def connection_info(app_name: str, *, state_dir: str | os.PathLike) -> ConnectionInfo:
@@ -1358,14 +1367,7 @@ class ChatGPTAccounts:
             _atomic_write(path, {"schema": _SCHEMA, "app_name": self._app_name, "host_id": host},
                           directory=directory)
             return host
-        if not isinstance(doc, dict) or doc.get("schema") != _SCHEMA:
-            raise ConfigError("unknown modelSpell ChatGPT state schema; refusing to change it")
-        if doc.get("app_name") != self._app_name:
-            raise ConfigError("state_dir belongs to application with a different name")
-        host = doc.get("host_id")
-        if not isinstance(host, str) or not re.fullmatch(r"urn:uuid:[0-9a-f-]{36}", host):
-            raise ConfigError("state_dir has an invalid host identifier")
-        return host
+        return _validate_manifest(doc, self._app_name)
 
     def _meta_path(self, pid: str) -> Path:
         if not _PROFILE_ID.fullmatch(pid):
@@ -1388,6 +1390,7 @@ class ChatGPTAccounts:
                 or meta.get("profile_id") != pid or meta.get("storage") not in ("file", "secure", "session")
                 or type(meta.get("generation")) is not int or meta["generation"] < 0
                 or type(meta.get("invalidated_through")) is not int or meta["invalidated_through"] < 0
+                or ("created_at" in meta and not _positive_time(meta["created_at"]))
                 or not isinstance(meta.get("label"), str)):
             raise _auth_error("invalid ChatGPT registration record", "unusable_record")
         if not any_storage and meta["storage"] != self._storage:
@@ -1488,14 +1491,24 @@ class ChatGPTAccounts:
         """Handles for this manager's registrations, oldest first. No network or inferred selection."""
         self._check_open()
         metas = []
-        for path in sorted((self._root / "registrations").glob("prof_*.json")):
-            pid = path.stem
-            if not _PROFILE_ID.fullmatch(pid):
+        directory = self._root / "registrations"
+        # A failed scan must never count as an empty set authorizing a new login.
+        try:
+            if self._storage == "file":
+                with _private_directory(directory) as fd:
+                    names = os.listdir(fd)
+            else:
+                names = os.listdir(directory)
+        except (ConfigError, OSError):
+            raise _auth_error("cannot list ChatGPT registrations", "unusable_record") from None
+        for name in sorted(names):
+            pid = name.removesuffix(".json")
+            if pid == name or not _PROFILE_ID.fullmatch(pid):
                 continue
             meta = self._load_meta(pid, any_storage=True)
             if meta.get("storage") == self._storage:
                 metas.append(meta)
-        metas.sort(key=lambda m: (m.get("created_at") or 0, m["profile_id"]))
+        metas.sort(key=lambda m: (m.get("created_at", 0), m["profile_id"]))
         return tuple(self._handle(m) for m in metas)
 
     def resolve_profile(self, profile_id: str) -> ChatGPTProfile:

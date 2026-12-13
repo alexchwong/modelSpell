@@ -416,3 +416,46 @@ def test_later_rotation_revokes_latest_committed_token_after_sync_error(chatgpt_
         successor = json.loads(secret_path(state, profile).read_text())["refresh_token"]
         assert accounts.sign_out(profile).remote_confirmed
         assert successor in chatgpt_fake.revoked
+
+
+@pytest.mark.parametrize("schema", [True, 1.0])
+def test_manifest_requires_integer_schema(chatgpt_fake, tmp_path, schema):
+    from chatgpt_fake import sign_in
+
+    state = tmp_path / "state"
+    with open_file(state) as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+        saved = accounts.save_connection(profile, "chosen").reference
+        pref = state / "connection.json"
+        original = pref.read_bytes()
+        chatgpt_fake.requests.clear()
+        change_record(state / "modelspell-chatgpt" / "manifest.json", schema=schema)
+        with pytest.raises(modelspell.ConfigError):
+            accounts.restore_connection(saved)
+        assert not chatgpt.clear_connection(APP, state_dir=state)
+        assert not accounts.save_connection(profile, "other").preference_updated
+    with pytest.raises(modelspell.ConfigError):
+        open_file(state)
+    assert pref.read_bytes() == original and not chatgpt_fake.requests
+
+
+def test_invalid_registration_time_isolated_from_exact_lookup(chatgpt_fake, tmp_path):
+    from chatgpt_fake import sign_in
+
+    state = tmp_path / "state"
+    with open_file(state) as accounts:
+        first = sign_in(chatgpt_fake, accounts)
+        second = sign_in(chatgpt_fake, accounts)
+        path = state / "modelspell-chatgpt" / "registrations" / f"{second.id}.json"
+        chatgpt_fake.requests.clear()
+        for value in ("invalid", True, None, -1, float("inf")):
+            change_record(path, created_at=value)
+            with pytest.raises(chatgpt.ChatGPTAuthError) as error:
+                accounts.list_profiles()
+            assert error.value.reason == "unusable_record"
+            assert accounts.status(accounts.resolve_profile(first.id)).signed_in
+        legacy = json.loads(path.read_text())
+        del legacy["created_at"]
+        path.write_text(json.dumps(legacy))
+        assert [p.id for p in accounts.list_profiles()] == [second.id, first.id]
+        assert not chatgpt_fake.requests

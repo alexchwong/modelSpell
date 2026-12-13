@@ -432,3 +432,22 @@ def test_cli_preserves_timing_fields_after_failed_auth_only(trial, chatgpt_fake,
     assert summary["time_recheck"] == "not_run" and 5 < summary["clock_offset_seconds"] <= 20
     assert "synthetic-wrong-nonce" not in output and "person@example.test" not in output
     assert not any(request["path"].startswith("/v1/") for request in fake.requests)
+
+
+def test_trial_requires_cleanup_before_reauthorization(trial, chatgpt_fake, monkeypatch):
+    from chatgpt_fake import sign_in
+    from modelspell.chatgpt import ChatGPTAccounts
+
+    example, state, run = trial
+    with ChatGPTAccounts(example.APP_NAME, state_dir=state, storage="file") as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+        path = state / "modelspell-chatgpt" / "credentials" / f"{profile.id}.json"
+        path.chmod(0o644)
+        assert not accounts.sign_out(profile).local_cleared
+        path.chmod(0o600)
+    chatgpt_fake.requests.clear()
+    monkeypatch.setattr(ChatGPTAccounts, "start_sign_in", lambda *a, **kw: pytest.fail("unexpected authorization"))
+    for flags, expected in [((), 1), (("--auth-only",), 3)]:
+        code, rows, _ = run("--storage", "file", "--profile-id", profile.id, *flags)
+        assert (code, rows[-1]["reason"]) == (expected, "incomplete_sign_out")
+    assert not chatgpt_fake.requests

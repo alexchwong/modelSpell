@@ -194,10 +194,12 @@ def show_profiles(accounts, profile_id=None):
             pass  # preserve the original result
 
 
-def auth_only(accounts, profile):
+def start_trial_sign_in(accounts, profile, *, reuse_signed_in=False):
     if profile is not None:
         status = accounts.status(profile)
         guidance = account_guidance(status=status)
+        if reuse_signed_in and status.signed_in:
+            return None
         if "list_models" in guidance.actions:
             raise TrialOutcome("blocked", "already_signed_in")
         if "reauthorize" not in guidance.actions:
@@ -229,7 +231,7 @@ def verify(args, mode, state_dir):
                 try:
                     if profile is None and accounts.list_profiles():
                         raise TrialOutcome("blocked", "select_profile")
-                    attempt = auth_only(accounts, profile)
+                    attempt = start_trial_sign_in(accounts, profile)
                     profile = finish_sign_in(attempt)
                 finally:
                     show_profiles(accounts, args.profile_id)
@@ -343,8 +345,8 @@ def legacy(args):
     try:
         with ChatGPTAccounts(APP_NAME, state_dir=state_dir, storage=args.storage) as accounts:
             profile = choose_profile(accounts, args.profile_id)
-            if profile is None or not accounts.status(profile).signed_in:
-                attempt = accounts.start_sign_in(profile=profile, label="Trial account" if profile is None else None)
+            attempt = start_trial_sign_in(accounts, profile, reuse_signed_in=True)
+            if attempt is not None:
                 profile = finish_sign_in(attempt)
             status = accounts.status(profile)
             record("L01_status", signed_in=status.signed_in, plan_access_granted=status.plan_access_granted,

@@ -622,3 +622,38 @@ def test_same_account_ui_reauthorization_rebinds_saved_model(chatgpt_fake, tmp_p
         assert state["chatgpt_ready"] and state["model"] == "saved-model"
         assert state["chatgpt_connection_id"] != old["chatgpt_connection_id"]
         assert not any(r["path"].startswith("/v1/") for r in chatgpt_fake.requests)
+
+
+@pytest.mark.parametrize("fault", ["permissions", "scan"])
+def test_failed_registration_scan_blocks_new_login(chat_ui, chatgpt_fake, monkeypatch, fault):
+    import os
+
+    profile = browser_sign_in(chat_ui, chatgpt_fake, storage="file")
+    manager = chat_ui.chatgpt.account_manager("file")
+    directory = manager._root / "registrations"
+    chatgpt_fake.requests.clear()
+
+    listdir = os.listdir
+
+    def failed_scan(fd="."):
+        if isinstance(fd, int) and os.path.samestat(os.fstat(fd), directory.stat()):
+            raise OSError("synthetic scan failure")
+        return listdir(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(manager, "start_sign_in", lambda **kw: pytest.fail("unexpected authorization"))
+        if fault == "permissions":
+            directory.chmod(0)
+        else:
+            patch.setattr(os, "listdir", failed_scan)
+        try:
+            error = refuse(chat_ui, "/api/chatgpt/status?storage=file", None)
+            assert error["reason"] == "unusable_record" and "sign_in" not in error["actions"]
+            status, headers, _ = navigate(chat_ui, uuid.uuid4().hex, storage="file")
+            assert status == 400 and "Location" not in headers
+            if fault == "scan":
+                assert account_status(chat_ui, profile, storage="file")["selected"]["signed_in"]
+        finally:
+            directory.chmod(0o700)
+    assert account_status(chat_ui, storage="file")["selected"]["id"] == profile
+    assert not chatgpt_fake.requests
