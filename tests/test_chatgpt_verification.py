@@ -74,6 +74,34 @@ def test_auth_only_browser_refusal_cancels(trial, chatgpt_fake, monkeypatch):
     assert "https://" not in out and not chatgpt_fake.requests
 
 
+def test_exact_trial_profile_works_despite_unrelated_registration_damage(trial, chatgpt_fake, monkeypatch):
+    from chatgpt_fake import sign_in
+    from modelspell.chatgpt import ChatGPTAccounts, SignInAttempt
+
+    example, state, run = trial
+    with ChatGPTAccounts(example.APP_NAME, state_dir=state, storage="file") as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+        broken = state / "modelspell-chatgpt" / "registrations" / f"prof_{'f' * 32}.json"
+        broken.write_text("{")
+        broken.chmod(0o600)
+        args = ("--storage", "file", "--profile-id", profile.id)
+        chatgpt_fake.requests.clear()
+        assert run("--verify-saved", *args)[0] == 0
+        assert [request["path"] for request in chatgpt_fake.requests] == ["/v1/models"]
+        assert accounts.sign_out(profile).restart_safe
+        chatgpt_fake.requests.clear()
+
+        def approve(attempt):
+            assert chatgpt_fake.browser(attempt)[0][0] == 200
+            return True
+
+        monkeypatch.setattr(SignInAttempt, "open_browser", approve)
+        assert run("--auth-only", *args)[0] == 0
+        assert not any(request["path"].startswith("/v1/") for request in chatgpt_fake.requests)
+        assert accounts.status(accounts.resolve_profile(profile.id)).plan_access_granted
+        assert run("--auth-only", "--storage", "file")[1][-1]["reason"] == "unusable_record"
+
+
 _CHILD = r"""
 import builtins, runpy, sys, webbrowser
 from pathlib import Path
@@ -106,7 +134,8 @@ runpy.run_path(helper, run_name='__main__')
 """
 
 
-def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monkeypatch):
+@pytest.mark.parametrize("storage", ["secure", "file"])
+def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monkeypatch, storage):
     from chatgpt_fake import FakeKeyring, install_keyring
     from modelspell.chatgpt import ChatGPTAccounts
     from types import SimpleNamespace
@@ -119,7 +148,7 @@ def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monk
 
     def child(*args, handoff=None, callback=None):
         cmd = [sys.executable, "-c", _CHILD, str(ROOT / "tests"), str(HELPER), fake.base, str(store),
-               str(handoff) if handoff else "-", "--state-dir", str(state), *args]
+               str(handoff) if handoff else "-", "--state-dir", str(state), "--storage", storage, *args]
         # Keep the progress read from buffering later JSON records before communicate().
         proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, bufsize=0)
@@ -138,7 +167,10 @@ def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monk
                     handoff.unlink()
                     assert fake.browser(SimpleNamespace(authorization_url=url), **(callback or {}))[0][0] == 200
             report, errors = proc.communicate(timeout=12)
-            assert not errors
+            if storage == "file" and "--auth-only" in args:
+                assert b"unencrypted file" in errors and b"Windows apps" in errors
+            else:
+                assert not errors
             assert b"https://" not in report and b"prof_" not in report and b"example.test" not in report
             return proc.returncode, [json.loads(line) for line in report.splitlines()]
         finally:
@@ -149,7 +181,7 @@ def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monk
     fake.id_overrides = {"nonce": None}
     code, records = child("--auth-only", handoff=tmp_path / "first")
     assert code == 1 and records[-1]["diagnostic"] == "nonce_invalid"
-    with ChatGPTAccounts("modelSpell trial", state_dir=state) as accounts:
+    with ChatGPTAccounts("modelSpell trial", state_dir=state, storage=storage) as accounts:
         (p,) = accounts.list_profiles()
         assert accounts.status(p).credential_state == "signed_out"
     fake.id_overrides = {}
@@ -162,16 +194,26 @@ def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monk
 
     code, records = child("--verify-saved", "--profile-id", p.id)
     assert code == 0 and records[-1]["steps"]["plain"] == "not_run" and fake.refresh_count == 0
-    backend = FakeKeyring(str(store))
-    (key, record), = backend.records().items()
-    service, _, user = key.partition("|")
+    if storage == "file":
+        record_path = state / "modelspell-chatgpt" / "credentials" / f"{p.id}.json"
+        record = json.loads(record_path.read_text())
+
+        def update_record():
+            record_path.write_text(json.dumps(record))
+    else:
+        backend = FakeKeyring(str(store))
+        (key, record), = backend.records().items()
+        service, _, user = key.partition("|")
+
+        def update_record():
+            backend.set_password(service, user, json.dumps(record))
     record["expires_at"] = time.time() + 60
     record["earliest_refresh_at"] = time.time() + 30
-    backend.set_password(service, user, json.dumps(record))
+    update_record()
     assert child("--verify-saved", "--profile-id", p.id)[0] == 0 and fake.refresh_count == 0
     record["expires_at"] = time.time() - 10
     record["earliest_refresh_at"] = time.time() - 10
-    backend.set_password(service, user, json.dumps(record))
+    update_record()
     assert child("--verify-saved", "--profile-id", p.id)[0] == 0
     assert child("--verify-saved", "--profile-id", p.id)[0] == 0 and fake.refresh_count == 1
     assert [r["path"] for r in fake.requests if r["path"].startswith("/v1/")] == ["/v1/models"] * 4

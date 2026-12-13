@@ -105,7 +105,7 @@ async def check(browser, scenario):
 
             await open_session()
             assert not fake.requests, "storage selection started provider work"
-            assert set(server.chatgpt.accounts) <= {"session"}, "storage selection initialized the other mode"
+            assert set(server.chatgpt.accounts) <= {"file", "session"}, "storage selection initialized secure mode"
             sign_in = page.locator("#chatgpt-sign-in")
             status = page.locator("#chatgpt-status")
 
@@ -293,8 +293,8 @@ async def check_saved_storage_failure(browser, override):
             await page.locator("#chatgpt-secure").click()
             status = page.locator("#chatgpt-status")
             await expect(status).to_contain_text("secure_storage_unavailable")
-            await expect(page.locator("#chatgpt-retry-secure")).to_be_visible()
-            await page.locator("#chatgpt-retry-secure").click()
+            await expect(page.locator("#chatgpt-retry-storage")).to_be_visible()
+            await page.locator("#chatgpt-retry-storage").click()
             await expect(status).to_contain_text("secure_storage_unavailable")
             await page.locator("#chatgpt-use-session").click()
             await expect(page.locator("#chatgpt-session")).to_have_attribute("aria-pressed", "true")
@@ -310,6 +310,66 @@ async def check_saved_storage_failure(browser, override):
             server.server_close()
             thread.join(timeout=5)
             fake.close()
+
+
+async def check_api_driven_options(browser):
+    """Exercise the browser projection without adding a production storage backend."""
+    with TemporaryDirectory() as state:
+        server = UIServer(chatgpt_dir=state)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            context = await browser.new_context(service_workers="block")
+            origin = f"http://{urlsplit(server.url).netloc}"
+            await context.route(lambda url: not url.startswith(origin + "/"), lambda route: route.abort())
+            selected = []
+            permitted = ["choose_storage"]
+
+            async def state_options(route):
+                reply = await route.fetch()
+                data = await reply.json()
+                data["chatgpt_storage_options"].insert(0, {
+                    "id": "fixture-option", "label": "Fixture storage", "persistent": True,
+                    "recommended": False, "available": True, "disclosure": "Synthetic only",
+                })
+                data["chatgpt_initial_storage"] = None
+                await route.fulfill(response=reply, json=data)
+
+            async def status(route):
+                query = parse_qs(urlsplit(route.request.url).query)
+                selected.append(query["storage"][0])
+                actions = [action for action in permitted
+                           if action != "save" or query.get("model_selected") == ["1"]]
+                await route.fulfill(json={
+                    "profiles": [{"id": "fixture", "label": "Fixture"}],
+                    "selected": {"id": "fixture", "credential_state": "ready"},
+                    "guidance": {"actions": actions, "message": "Fixture status"},
+                })
+
+            await context.route(origin + "/api/state", state_options)
+            await context.route(origin + "/api/chatgpt/status?*", status)
+            await context.route(origin + "/api/models", lambda route: route.fulfill(
+                json={"models": [{"id": "fixture-unfamiliar-model"}]}))
+            page = await context.new_page()
+            page.set_default_timeout(6000)
+            await page.goto(server.url)
+            await page.locator("#open-settings").click()
+            await page.locator("#kind").select_option("chatgpt_plan")
+            await page.get_by_role("button", name="Fixture storage").click()
+            await expect(page.locator("#chatgpt-status")).to_have_text("Fixture status")
+            assert selected == ["fixture-option"]
+            await expect(page.locator("#load-models")).to_be_disabled()
+            permitted[:] = ["choose_storage", "list_models", "save", "unrecognized_action"]
+            await page.locator("#chatgpt-session").click()
+            await page.get_by_role("button", name="Fixture storage").click()
+            await expect(page.locator("#load-models")).to_be_enabled()
+            await expect(page.locator("#chatgpt-model")).to_have_value("fixture-unfamiliar-model")
+            await expect(page.locator("#save")).to_be_enabled()
+            await context.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 async def main(chromium):
@@ -331,6 +391,8 @@ async def main(chromium):
             for override in (False, True):
                 await check_saved_storage_failure(browser, override)
             print("PASS ChatGPT browser saved storage recovery", flush=True)
+            await check_api_driven_options(browser)
+            print("PASS ChatGPT browser API-driven controls", flush=True)
         finally:
             await browser.close()
 

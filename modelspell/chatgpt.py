@@ -1,8 +1,8 @@
 """Sign in with ChatGPT for the `chatgpt_plan` endpoint (0.4.2 spec v1.1 §4.2, §5).
 
 A caller-owned `ChatGPTAccounts` manager registers this application with the owner's ChatGPT
-account, keeps each registration's credentials in protected storage (Linux Secret Service) or in
-memory only, renews them under a cross-process lock, and signs out. It hands out opaque
+account, keeps credentials in Linux Secret Service, in private files or in memory, renews them
+under a cross-process lock, and signs out. It hands out opaque
 `ChatGPTProfile` handles for `Endpoint(kind="chatgpt_plan", profile=...)`; tokens never leave it.
 
 Importing this module touches no file, keyring, browser or network. The optional dependencies
@@ -33,10 +33,12 @@ from typing import Any, Iterator
 from . import _http, _plan
 from ._cancel import CancelHandle, _Stop, _Watch, _call_until
 from ._plan import ISSUER, USAGE_SETTINGS_URL, ChatGPTAuthError, ChatGPTProfile, ChatGPTRequestError
-from .errors import Cancelled, ConfigError, ConnectError, ModelSpellError, RequestTimeout, ResponseFormatError
+from .errors import Cancelled, ConfigError, ConnectError, ModelSpellError, RequestTimeout, ResponseFormatError, UnsupportedSetting
 
 __all__ = ["ChatGPTAccounts", "ChatGPTProfile", "ChatGPTStatus", "SignInAttempt", "SignOutResult",
-           "ChatGPTAuthError", "ChatGPTRequestError", "CREDENTIAL_STATES", "USAGE_SETTINGS_URL"]
+           "ChatGPTAuthError", "ChatGPTRequestError", "CREDENTIAL_STATES", "USAGE_SETTINGS_URL",
+           "StorageOption", "ConnectionRef", "ConnectionInfo", "ChatGPTConnection", "AccountGuidance",
+           "storage_options", "connection_info", "clear_connection", "account_guidance"]
 
 # --- fixed protocol values (§5.1, §5.2; OpenAI SIWC open-source flow) -------------------------------
 DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
@@ -49,7 +51,8 @@ DYNAMIC_CLIENT = "dynamic_agent_client"
 CALLBACK_PATH = "/auth/callback"
 ATTEMPT_LIFETIME = 300.0
 CREDENTIAL_STATES = ("signed_out", "identity_only", "ready", "renewal_needed", "renewal_uncertain",
-                     "reauthorization_required", "secure_storage_unavailable", "incomplete_sign_out")
+                     "reauthorization_required", "secure_storage_unavailable", "incomplete_sign_out",
+                     "file_storage_unavailable")
 _TERMINAL_REFRESH = frozenset({"invalid_grant", "invalid_refresh_token", "token_expired", "refresh_token_expired",
                                "refresh_token_invalidated", "refresh_token_reused"})
 _SCHEMA = 1
@@ -379,13 +382,78 @@ class SignOutResult:
     reason: str | None
 
 
+@dataclass(frozen=True)
+class StorageOption:
+    id: str
+    label: str
+    persistent: bool
+    recommended: bool
+    disclosure: str
+    prerequisites: str
+    available: bool | None
+
+
+@dataclass(frozen=True)
+class ConnectionRef:
+    storage: str
+    profile_id: str = field(repr=False)
+    generation: int = field(repr=False)
+    model: str
+
+
+@dataclass(frozen=True)
+class ConnectionInfo:
+    first_use: bool
+    saved: ConnectionRef | None
+
+
+@dataclass(frozen=True)
+class ChatGPTConnection:
+    profile: ChatGPTProfile = field(repr=False)
+    reference: ConnectionRef
+    preference_updated: bool
+
+
+@dataclass(frozen=True)
+class AccountGuidance:
+    actions: tuple[str, ...]
+    reason: str | None
+    diagnostic: str | None
+    message: str
+
+
+_STORAGE_OPTIONS = (
+    StorageOption("file", "Remember me on this device", True, True,
+                  "This device stores your login credentials in an unencrypted file. Programs running as you "
+                  "can read it, and backups may copy it. On WSL2, Windows apps using \\\\wsl$ have the Linux "
+                  "distribution’s default-user permissions and can read that user’s credentials.",
+                  "Use a private local filesystem. On WSL2, use the Linux home filesystem.", None),
+    StorageOption("secure", "Remember me", True, False, "Credentials are kept in the system keyring.",
+                  "Requires an available, unlocked Linux Secret Service and its Python clients.", None),
+    StorageOption("session", "This session", False, False, "Credentials are cleared when this process exits.",
+                  "Uses process memory.", None),
+)
+
+
+def storage_options() -> tuple[StorageOption, ...]:
+    """Describe storage without probing services or selecting a mode."""
+    return _STORAGE_OPTIONS
+
+
 class _StorageError(Exception):
     def __init__(self, message="secure storage is unavailable", *, diagnostic="storage_unavailable"):
         super().__init__(message)
         self.diagnostic = diagnostic
 
 
+class _FileStorageError(_StorageError):
+    pass
+
+
 def _storage_error(exc: _StorageError) -> ChatGPTAuthError:
+    if isinstance(exc, _FileStorageError):
+        return _auth_error("Private credential files are unavailable.", "file_storage_unavailable",
+                           diagnostic=exc.diagnostic)
     return _auth_error("secure credential storage (Linux Secret Service) is unavailable",
                        "secure_storage_unavailable", diagnostic=exc.diagnostic)
 
@@ -397,6 +465,7 @@ class _LockTimeout(Exception):
 class _SessionStore:
     """Credentials in memory only (storage="session"): nothing is written, a restart forgets them."""
     mode = "session"
+    persistent = False
 
     def __init__(self) -> None:
         self._records: dict[str, dict] = {}
@@ -421,6 +490,7 @@ class _SessionStore:
 class _SecureStore:
     """One protected Secret Service item per registration, holding the complete secret record."""
     mode = "secure"
+    persistent = True
 
     def __init__(self, backend: Any, service: str) -> None:
         self._backend, self._service = backend, service
@@ -528,20 +598,23 @@ def _private_dir(path: Path) -> None:
     _check_private_dir(path)
 
 
-def _read_json_file(path: Path) -> Any:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags)
+def _read_json_file(path: Path, *, directory: int | None = None) -> Any:
+    flags = os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, dir_fd=directory)
     with os.fdopen(fd, "r", encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
         if (not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077
+                or (directory is not None and (stat.S_IMODE(info.st_mode) != 0o600 or info.st_nlink != 1))
                 or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
             raise ConfigError(f"{path} is not a private regular file")
         return json.load(handle)
 
 
-def _atomic_write(path: Path, value: Any, *, deadline: float | None = None) -> None:
+def _atomic_write(path: Path, value: Any, *, deadline: float | None = None,
+                  directory: int | None = None) -> None:
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(8)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                 0o600, dir_fd=directory)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
             json.dump(value, handle, sort_keys=True)
@@ -549,18 +622,315 @@ def _atomic_write(path: Path, value: Any, *, deadline: float | None = None) -> N
             os.fsync(handle.fileno())
         if deadline is not None:
             _remaining(deadline)
-        os.replace(tmp, path)
+        if directory is None:
+            os.replace(tmp, path)
+        else:
+            os.replace(tmp, path, src_dir_fd=directory, dst_dir_fd=directory)
     except BaseException:
         try:
-            os.unlink(tmp)
+            os.unlink(tmp, dir_fd=directory)
         except OSError:
             pass
         raise
+    if directory is not None:
+        os.fsync(directory)
+        return
     dir_fd = os.open(path.parent, os.O_RDONLY)
     try:
         os.fsync(dir_fd)
     finally:
         os.close(dir_fd)
+
+
+@contextmanager
+def _private_directory(path: Path, *, create: bool = False) -> Iterator[int]:
+    """Open each path component without following links, then check the private leaf."""
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    fd = os.open(path.anchor, flags)
+    try:
+        for name in path.parts[1:]:
+            if name == "..":
+                raise ConfigError("Parent traversal in a private state path")
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+            except FileNotFoundError:
+                if not create:
+                    raise
+                try:
+                    os.mkdir(name, 0o700, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                os.fsync(fd)
+                child = os.open(name, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+                raise ConfigError("A state directory ancestor is writable by other users")
+        info = os.fstat(fd)
+        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+            raise ConfigError("The state directory must be private and owned by the current user")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _private_entry(directory: int, name: str) -> bool:
+    try:
+        info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+            or info.st_uid != os.getuid() or info.st_nlink != 1):
+        raise ConfigError("Unsafe entry in private state")
+    return True
+
+
+def _checked_unlink(directory: int, name: str, deadline: float | None = None) -> None:
+    if not _private_entry(directory, name):
+        return
+    if deadline is not None:
+        _remaining(deadline)
+    os.unlink(name, dir_fd=directory)
+
+
+class _FileStore:
+    mode = "file"
+    persistent = True
+
+    def __init__(self, root: Path, host_id: str):
+        self._root = root
+        self._host_id = host_id
+
+    @contextmanager
+    def _directory(self, *, create: bool = False) -> Iterator[int | None]:
+        try:
+            with _private_directory(self._root) as parent:
+                if create:
+                    try:
+                        os.mkdir("credentials", 0o700, dir_fd=parent)
+                    except FileExistsError:
+                        pass
+                    else:
+                        os.fsync(parent)
+                if "credentials" not in os.listdir(parent):
+                    yield None
+                else:
+                    fd = os.open("credentials", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                 dir_fd=parent)
+                    try:
+                        info = os.fstat(fd)
+                        if info.st_uid != os.getuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                            raise ConfigError("The credential directory must be private")
+                        yield fd
+                    finally:
+                        os.close(fd)
+        except (ConfigError, NotADirectoryError):
+            raise _FileStorageError(diagnostic="unsafe_path") from None
+        except OSError:
+            raise _FileStorageError(diagnostic="storage_unavailable") from None
+
+    def check(self) -> None:
+        with self._directory():
+            pass
+
+    def _read_owned(self, fd: int, pid: str, deadline: float | None = None) -> dict | None:
+        try:
+            if deadline is not None:
+                _remaining(deadline)
+            record = _read_json_file(Path(f"{pid}.json"), directory=fd)
+        except FileNotFoundError:
+            return None
+        except ValueError:
+            raise _FileStorageError(diagnostic="unreadable_record") from None
+        if (not isinstance(record, dict) or type(record.get("schema")) is not int or record["schema"] != _SCHEMA
+                or record.get("host_id") != self._host_id or record.get("profile_id") != pid
+                or record.get("storage") != "file"
+                or type(record.get("generation")) is not int or record["generation"] < 1
+                or not isinstance(record.get("client_id"), str) or not record["client_id"]
+                or not isinstance(record.get("subject"), str) or not record["subject"]):
+            raise _FileStorageError(diagnostic="unreadable_record")
+        return record
+
+    def get(self, pid: str, *, deadline: float | None = None) -> dict | None:
+        with self._directory() as fd:
+            record = self._read_owned(fd, pid, deadline) if fd is not None else None
+            if record is None:
+                return None
+            earliest = record.get("earliest_refresh_at")
+            scope = record.get("scope")
+            refresh = record.get("refresh_token")
+            if (type(record.get("version")) is not int or record["version"] < 1
+                    or not _selection_since(record)
+                    or type(record.get("unusable")) is not bool
+                    or type(record.get("renewal_in_progress")) is not bool
+                    or not _positive_time(record.get("expires_at"))
+                    or (earliest is not None and not _positive_time(earliest))
+                    or not isinstance(record.get("access_token"), str) or not record["access_token"]
+                    or not isinstance(record.get("id_token"), str) or not record["id_token"]
+                    or (refresh is not None and (not isinstance(refresh, str) or not refresh))
+                    or not isinstance(scope, list) or not all(isinstance(value, str) for value in scope)):
+                raise _FileStorageError(diagnostic="unreadable_record")
+            # Confirm any replacement whose writer could not finish syncing the directory.
+            os.fsync(fd)
+            return record
+
+    @staticmethod
+    def _temporary_names(fd: int, pid: str) -> list[str]:
+        pattern = re.compile(rf"\.{pid}\.json\.[0-9a-f]{{16}}\.tmp")
+        return [name for name in os.listdir(fd) if pattern.fullmatch(name)]
+
+    def put(self, pid: str, record: dict) -> None:
+        try:
+            with self._directory(create=True) as fd:
+                existing = self._read_owned(fd, pid)
+                if existing is not None and (existing["generation"] > record["generation"]
+                        or existing["client_id"] != record["client_id"] or existing["subject"] != record["subject"]):
+                    raise _FileStorageError(diagnostic="unreadable_record")
+                for name in self._temporary_names(fd, pid):
+                    _checked_unlink(fd, name)
+                _atomic_write(Path(f"{pid}.json"), dict(record, host_id=self._host_id,
+                                                      profile_id=pid, storage="file"), directory=fd)
+        except _FileStorageError as exc:
+            if exc.diagnostic == "unsafe_path":
+                raise
+            raise _FileStorageError(diagnostic="persistence_failed") from None
+
+    def delete(self, pid: str, *, registration: dict, deadline: float | None = None) -> None:
+        # Caller holds the registration lock and has checked the committed generation.
+        name = f"{pid}.json"
+        with self._directory() as fd:
+            if fd is None:
+                with _private_directory(self._root) as parent:
+                    os.fsync(parent)
+                return
+            record = self._read_owned(fd, pid, deadline)
+            generation = registration["generation"]
+            # Replacement can reach disk before the matching metadata commit.
+            successor = max(generation, registration["invalidated_through"]) + 1
+            if record is not None and (record["client_id"] != registration.get("client_id")
+                    or (generation > 0 and record["subject"] != registration.get("subject"))
+                    or record["generation"] not in (generation, generation + 1, successor)):
+                raise _FileStorageError(diagnostic="unreadable_record")
+            for residue in self._temporary_names(fd, pid):
+                _checked_unlink(fd, residue, deadline)
+            _checked_unlink(fd, name, deadline)
+            os.fsync(fd)
+            if name in os.listdir(fd) or self._temporary_names(fd, pid):
+                raise _FileStorageError(diagnostic="persistence_failed")
+
+    def clear(self) -> None:
+        pass
+
+
+def _state_path(app_name: str, state_dir: str | os.PathLike) -> Path:
+    if not isinstance(app_name, str) or not 1 <= len(app_name) <= 64 or not app_name.isprintable() \
+            or app_name != app_name.strip():
+        raise ConfigError("app_name must be a printable, trimmed str of 1-64 characters")
+    try:
+        path = Path(os.fspath(state_dir))
+    except TypeError:
+        raise ConfigError("state_dir must be a path") from None
+    if not path.is_absolute() or ".." in path.parts:
+        raise ConfigError("state_dir must be an absolute path to the application's private config directory")
+    return path
+
+
+_PREFERENCE = Path("connection.json")
+
+
+def _read_reference(fd: int) -> ConnectionRef | None:
+    try:
+        doc = _read_json_file(_PREFERENCE, directory=fd)
+    except FileNotFoundError:
+        return None
+    except (ConfigError, OSError, ValueError):
+        raise _auth_error("The saved connection is unreadable.", "connection_unavailable") from None
+    if (not isinstance(doc, dict) or doc.keys() != {
+            "schema", "kind", "storage", "profile_id", "generation", "model"}
+            or type(doc["schema"]) is not int or doc["schema"] != 1 or doc["kind"] != "chatgpt_plan"
+            or doc["storage"] not in tuple(option.id for option in storage_options() if option.persistent)
+            or not isinstance(doc["profile_id"], str) or not _PROFILE_ID.fullmatch(doc["profile_id"])
+            or type(doc["generation"]) is not int or doc["generation"] <= 0
+            or not isinstance(doc["model"], str) or not doc["model"].strip()):
+        raise _auth_error("The saved connection is invalid.", "connection_unavailable")
+    return ConnectionRef(doc["storage"], doc["profile_id"], doc["generation"], doc["model"])
+
+
+def _check_preference_owner(path: Path, app_name: str) -> None:
+    with _private_directory(path / "modelspell-chatgpt") as root:
+        manifest = _read_json_file(Path("manifest.json"), directory=root)
+    if (not isinstance(manifest, dict) or manifest.get("schema") != _SCHEMA
+            or manifest.get("app_name") != app_name):
+        raise ConfigError("The state directory belongs to a different application or schema")
+
+
+def connection_info(app_name: str, *, state_dir: str | os.PathLike) -> ConnectionInfo:
+    """Read preference and first-use information without opening a credential store."""
+    path = _state_path(app_name, state_dir)
+    try:
+        with _private_directory(path) as fd:
+            saved = _read_reference(fd)
+            established = "modelspell-chatgpt" in os.listdir(fd)
+            if established or saved is not None:
+                try:
+                    _check_preference_owner(path, app_name)
+                except (ValueError, OSError):
+                    raise _auth_error("Profile state is unavailable.", "connection_unavailable") from None
+            return ConnectionInfo(not established and saved is None, saved)
+    except FileNotFoundError:
+        return ConnectionInfo(True, None)
+    except OSError:
+        raise ConfigError("Cannot open the private state directory") from None
+
+
+@contextmanager
+def _preference_lock(path: Path) -> Iterator[int]:
+    import fcntl
+
+    with _private_directory(path) as directory:
+        fd = os.open(".connection.lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o600, dir_fd=directory)
+        try:
+            info = os.fstat(fd)
+            if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                    or info.st_uid != os.getuid() or info.st_nlink != 1):
+                raise ConfigError("Unsafe connection lock")
+            deadline = time.monotonic() + _LOCK_WAIT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    _wait_step(deadline, None)
+            yield directory
+        finally:
+            os.close(fd)
+
+
+def clear_connection(app_name: str, *, state_dir: str | os.PathLike,
+                     match: ConnectionRef | None = None) -> bool:
+    """Remove this application's preference without touching credentials."""
+    path = _state_path(app_name, state_dir)
+    if match is not None and not isinstance(match, ConnectionRef):
+        raise ConfigError("match must be a ConnectionRef")
+    try:
+        with _private_directory(path) as fd:
+            if _PREFERENCE.name not in os.listdir(fd):
+                # A manager that has not yet created the app state cannot own a preference.
+                if "modelspell-chatgpt" not in os.listdir(fd):
+                    return True
+        _check_preference_owner(path, app_name)
+        with _preference_lock(path) as fd:
+            if match is not None and _read_reference(fd) != match:
+                return True
+            _checked_unlink(fd, _PREFERENCE.name)
+            os.fsync(fd)
+            return _PREFERENCE.name not in os.listdir(fd)
+    except FileNotFoundError:
+        return not path.exists()
+    except (ConfigError, ChatGPTAuthError, OSError, ValueError, _LockTimeout):
+        return False
 
 
 # --- sign-in attempt ----------------------------------------------------------------------------------
@@ -577,14 +947,14 @@ class SignInAttempt:
     @classmethod
     def _make(cls, manager: "ChatGPTAccounts", profile_id: str | None, label: str, client_id: str,
               reconsent: bool, id_token_hint: str | None, *, baseline: tuple[int, int] = (0, 0),
-              had_secure_record: bool = False,
+              had_persistent_record: bool = False,
               was_fenced: bool = False) -> "SignInAttempt":
         _, WebApplicationClient = _deps()
         self = object.__new__(cls)
         self._manager, self._profile_id, self._label, self._client_id = manager, profile_id, label, client_id
         self._new = profile_id is None
         self._baseline = baseline
-        self._had_secure_record = had_secure_record
+        self._had_persistent_record = had_persistent_record
         self._was_fenced = was_fenced
         self._lock = threading.Lock()
         self._event = threading.Event()
@@ -884,22 +1254,14 @@ class ChatGPTAccounts:
     """Caller-owned manager for ChatGPT registrations of one application (§4.2).
 
     app_name is the visible calling application; state_dir is its private configuration directory.
-    storage="secure" keeps credentials in the Linux Secret Service; storage="session" keeps them in
-    memory only, so closing or restarting requires a new sign-in. There is no global active account.
+    The secure default uses Linux Secret Service. File mode uses owner-only plaintext files.
+    Session mode keeps credentials in memory until close. Each caller owns its account manager.
     """
 
     def __init__(self, app_name: str, *, state_dir: str | os.PathLike, storage: str = "secure") -> None:
-        if not isinstance(app_name, str) or not 1 <= len(app_name) <= 64 or not app_name.isprintable() \
-                or app_name != app_name.strip():
-            raise ConfigError("app_name must be a printable, trimmed str of 1-64 characters")
-        if storage not in ("secure", "session"):
-            raise ConfigError("storage must be 'secure' or 'session'")
-        try:
-            path = Path(os.fspath(state_dir))
-        except TypeError:
-            raise ConfigError("state_dir must be a path") from None
-        if not path.is_absolute():
-            raise ConfigError("state_dir must be an absolute path to the application's private config directory")
+        path = _state_path(app_name, state_dir)
+        if storage not in tuple(option.id for option in storage_options()):
+            raise ConfigError("storage must be 'file', 'secure' or 'session'")
         try:
             import fcntl  # noqa: F401  (POSIX locking: Linux and WSL2)
         except ImportError:
@@ -917,23 +1279,39 @@ class ChatGPTAccounts:
         self._session_revocations: dict[tuple[str, int], tuple[str | None, bool]] = {}
         self._attempts: set[SignInAttempt] = set()
         self._oidc: dict | None = None
+        self._root = path / "modelspell-chatgpt"
         try:
-            os.makedirs(path, mode=0o700, exist_ok=True)
-            self._root = path / "modelspell-chatgpt"
-            _private_dir(self._root)
-            _private_dir(self._root / "registrations")
-            _private_dir(self._root / "locks")
+            if storage == "file":
+                for directory in (path, self._root, self._root / "registrations", self._root / "locks"):
+                    try:
+                        with _private_directory(directory, create=True):
+                            pass
+                    except (ConfigError, OSError):
+                        raise _storage_error(_FileStorageError(diagnostic="unsafe_path")) from None
+            else:
+                os.makedirs(path, mode=0o700, exist_ok=True)
+                _private_dir(self._root)
+                _private_dir(self._root / "registrations")
+                _private_dir(self._root / "locks")
             self._host_id = self._manifest()
         except OSError as exc:
+            if storage == "file":
+                raise _storage_error(_FileStorageError(diagnostic="storage_unavailable")) from None
             raise ConfigError(f"cannot use state_dir: {exc.strerror or exc}") from None
-        if storage == "secure":
+        if storage == "file":
+            self._store: Any = _FileStore(self._root, self._host_id)
+            try:
+                self._store.check()
+            except _StorageError as exc:
+                raise _storage_error(exc) from None
+        elif storage == "secure":
             try:
                 backend = _open_secret_service()
                 if backend is None or not _qualified(backend):
                     raise _StorageError()
             except _StorageError as exc:
                 raise _storage_error(exc) from None
-            self._store: Any = _SecureStore(backend, f"modelspell-chatgpt:{app_name}:{self._host_id}")
+            self._store = _SecureStore(backend, f"modelspell-chatgpt:{app_name}:{self._host_id}")
         else:
             self._store = _SessionStore()
 
@@ -966,45 +1344,68 @@ class ChatGPTAccounts:
 
     # -- state files --
     def _manifest(self) -> str:
-        path = self._root / "manifest.json"
         with self._file_lock(self._root / "locks" / "manifest.lock", time.monotonic() + _LOCK_WAIT):
-            if path.exists():
-                doc = _read_json_file(path)
-                if not isinstance(doc, dict) or doc.get("schema") != _SCHEMA:
-                    raise ConfigError("unknown modelSpell ChatGPT state schema; refusing to change it")
-                if doc.get("app_name") != self._app_name:
-                    raise ConfigError(f"state_dir belongs to application {doc.get('app_name')!r}; "
-                                      "use that app_name or a different state_dir")
-                host = doc.get("host_id")
-                if not isinstance(host, str) or not re.fullmatch(r"urn:uuid:[0-9a-f-]{36}", host):
-                    raise ConfigError("state_dir has an invalid host identifier")
-                return host
+            if self._storage == "file":
+                with _private_directory(self._root) as fd:
+                    return self._read_or_create_manifest(Path("manifest.json"), directory=fd)
+            return self._read_or_create_manifest(self._root / "manifest.json")
+
+    def _read_or_create_manifest(self, path: Path, *, directory: int | None = None) -> str:
+        try:
+            doc = _read_json_file(path, directory=directory)
+        except FileNotFoundError:
             host = f"urn:uuid:{uuid.uuid4()}"
-            _atomic_write(path, {"schema": _SCHEMA, "app_name": self._app_name, "host_id": host})
+            _atomic_write(path, {"schema": _SCHEMA, "app_name": self._app_name, "host_id": host},
+                          directory=directory)
             return host
+        if not isinstance(doc, dict) or doc.get("schema") != _SCHEMA:
+            raise ConfigError("unknown modelSpell ChatGPT state schema; refusing to change it")
+        if doc.get("app_name") != self._app_name:
+            raise ConfigError("state_dir belongs to application with a different name")
+        host = doc.get("host_id")
+        if not isinstance(host, str) or not re.fullmatch(r"urn:uuid:[0-9a-f-]{36}", host):
+            raise ConfigError("state_dir has an invalid host identifier")
+        return host
 
     def _meta_path(self, pid: str) -> Path:
         if not _PROFILE_ID.fullmatch(pid):
             raise ConfigError("invalid profile identifier")
         return self._root / "registrations" / f"{pid}.json"
 
-    def _load_meta(self, pid: str) -> dict:
+    def _load_meta(self, pid: str, *, any_storage: bool = False) -> dict:
         try:
-            meta = _read_json_file(self._meta_path(pid))
+            path = self._meta_path(pid)
+            if self._storage == "file":
+                with _private_directory(path.parent) as fd:
+                    meta = _read_json_file(Path(path.name), directory=fd)
+            else:
+                meta = _read_json_file(path)
         except FileNotFoundError:
             raise _auth_error("unknown ChatGPT registration", "unknown_profile") from None
-        except (OSError, ValueError):
+        except (ConfigError, OSError, ValueError):
             raise _auth_error("unreadable ChatGPT registration record", "unusable_record") from None
-        if not isinstance(meta, dict) or meta.get("schema") != _SCHEMA or meta.get("profile_id") != pid:
-            raise _auth_error("unknown ChatGPT registration schema; the record was left unchanged", "unusable_record")
+        if (not isinstance(meta, dict) or type(meta.get("schema")) is not int or meta["schema"] != _SCHEMA
+                or meta.get("profile_id") != pid or meta.get("storage") not in ("file", "secure", "session")
+                or type(meta.get("generation")) is not int or meta["generation"] < 0
+                or type(meta.get("invalidated_through")) is not int or meta["invalidated_through"] < 0
+                or not isinstance(meta.get("label"), str)):
+            raise _auth_error("invalid ChatGPT registration record", "unusable_record")
+        if not any_storage and meta["storage"] != self._storage:
+            raise _state_error("unknown_profile")
         return meta
 
     def _write_meta(self, meta: dict, *, deadline: float | None = None) -> None:
-        _atomic_write(self._meta_path(meta["profile_id"]), meta, deadline=deadline)
+        path = self._meta_path(meta["profile_id"])
+        if self._storage == "file":
+            with _private_directory(path.parent) as fd:
+                _private_entry(fd, path.name)
+                _atomic_write(Path(path.name), meta, deadline=deadline, directory=fd)
+        else:
+            _atomic_write(path, meta, deadline=deadline)
 
     @staticmethod
     def _metadata_io(until: float, lock_fd: int, operation, *args):
-        """Bound the wait for non-secret metadata I/O while keeping the same flock until it exits."""
+        """Bound the wait for I/O while keeping the same flock until it exits."""
         _remaining(until)
         fd = os.dup(lock_fd)
         return _call_until(until, lambda: operation(*args), cleanup=lambda: os.close(fd))
@@ -1023,8 +1424,17 @@ class ChatGPTAccounts:
 
         def open_lock():
             # The file object also closes the descriptor if open returns after the caller's deadline.
-            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-            return open(path, "rb", buffering=0, opener=lambda name, _: os.open(name, flags, 0o600))
+            flags = os.O_RDWR | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0)
+            if self._storage != "file":
+                return open(path, "rb", buffering=0, opener=lambda name, _: os.open(name, flags, 0o600))
+            with _private_directory(path.parent) as fd:
+                lock = os.open(path.name, flags, 0o600, dir_fd=fd)
+                info = os.fstat(lock)
+                if (not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600
+                        or info.st_uid != os.getuid() or info.st_nlink != 1):
+                    os.close(lock)
+                    raise ConfigError("Unsafe registration lock")
+                return os.fdopen(lock, "rb", buffering=0)
 
         with (_call_until(deadline, open_lock) if bound_open else open_lock()) as handle:
             fd = handle.fileno()
@@ -1082,11 +1492,83 @@ class ChatGPTAccounts:
             pid = path.stem
             if not _PROFILE_ID.fullmatch(pid):
                 continue
-            meta = self._load_meta(pid)
+            meta = self._load_meta(pid, any_storage=True)
             if meta.get("storage") == self._storage:
                 metas.append(meta)
         metas.sort(key=lambda m: (m.get("created_at") or 0, m["profile_id"]))
         return tuple(self._handle(m) for m in metas)
+
+    def resolve_profile(self, profile_id: str) -> ChatGPTProfile:
+        """Resolve one registration independently of enumeration."""
+        self._check_open()
+        if not isinstance(profile_id, str) or not _PROFILE_ID.fullmatch(profile_id):
+            raise ConfigError("invalid profile identifier")
+        try:
+            with self._locked(profile_id, time.monotonic() + _LOCK_WAIT):
+                meta = self._load_meta(profile_id)
+                return self._handle(meta)
+        except _LockTimeout:
+            raise _state_error("session_busy") from None
+
+    def save_connection(self, profile: ChatGPTProfile, model: str) -> ChatGPTConnection:
+        """Validate a local connection and remember it if its storage is persistent."""
+        if not isinstance(model, str) or not model.strip():
+            raise ConfigError("Choose a ChatGPT model before saving.")
+        status = self.status(profile)
+        if not status.plan_access_granted:
+            raise _state_error(status.credential_state)
+        path = self._root.parent
+        reference = ConnectionRef(self._storage, profile.id, profile._generation, model.strip())
+        if not self._store.persistent:
+            updated = clear_connection(self._app_name, state_dir=path)
+        else:
+            try:
+                _check_preference_owner(path, self._app_name)
+                with _preference_lock(path) as fd:
+                    _private_entry(fd, _PREFERENCE.name)
+                    _atomic_write(_PREFERENCE, {"schema": 1, "kind": "chatgpt_plan",
+                                  "storage": reference.storage, "profile_id": reference.profile_id,
+                                  "generation": reference.generation, "model": reference.model}, directory=fd)
+                updated = True
+            except (ConfigError, OSError, ValueError, _LockTimeout):
+                updated = False
+        try:
+            status = self.status(profile)
+            if not status.plan_access_granted:
+                raise _state_error(status.credential_state)
+        except (ModelSpellError, OSError):
+            # A sign-out may have won while the preference lock was held.
+            if self._store.persistent:
+                clear_connection(self._app_name, state_dir=path, match=reference)
+            raise
+        return ChatGPTConnection(profile, reference, updated)
+
+    def restore_connection(self, expected: ConnectionRef) -> ChatGPTConnection | None:
+        """Resolve the exact remembered connection locally, including verified reauthorization."""
+        self._check_open()
+        if not isinstance(expected, ConnectionRef):
+            raise ConfigError("expected must be a ConnectionRef")
+        saved = connection_info(self._app_name, state_dir=self._root.parent).saved
+        if saved is None:
+            return None
+        if saved != expected or saved.storage != self._storage:
+            raise _state_error("connection_changed")
+        pid = saved.profile_id
+        profile = self.resolve_profile(pid)
+        try:
+            with self._locked(pid, time.monotonic() + _LOCK_WAIT):
+                meta = self._load_meta(pid)
+                status = self._status_locked(profile, meta)
+                if not status.plan_access_granted:
+                    raise _state_error(status.credential_state)
+                record = self._read_record(pid)
+                if (_state(meta, record, profile._generation, time.time()) not in ("ready", "renewal_needed")
+                        or not meta["invalidated_through"] < saved.generation <= profile._generation
+                        or saved.generation < _selection_since(record)):
+                    raise _state_error("connection_changed")
+                return ChatGPTConnection(profile, saved, True)
+        except _LockTimeout:
+            raise _state_error("session_busy") from None
 
     def start_sign_in(self, *, profile: ChatGPTProfile | None = None, label: str | None = None,
                       reconsent: bool = False) -> SignInAttempt:
@@ -1113,8 +1595,6 @@ class ChatGPTAccounts:
             try:
                 with self._locked(profile._id, time.monotonic() + _LOCK_WAIT):
                     meta = self._load_meta(profile._id)
-                    if meta.get("storage") != self._storage:
-                        raise ConfigError("that registration belongs to a different storage mode")
                     if not isinstance(meta.get("client_id"), str):
                         raise _auth_error("registration has no issued client; sign in as a new registration",
                                           "unusable_record")
@@ -1122,7 +1602,7 @@ class ChatGPTAccounts:
                     with self._lock:
                         fenced = (profile._id, generation) in self._fenced
                     record = None
-                    if generation > meta["invalidated_through"] and (self._storage == "secure" or not fenced):
+                    if generation > meta["invalidated_through"] and (self._store.persistent or not fenced):
                         record = self._read_record(profile._id)
             except _LockTimeout:
                 raise _auth_error("the registration is busy in another process", "session_busy") from None
@@ -1133,7 +1613,7 @@ class ChatGPTAccounts:
                 hint = record["id_token"]
             attempt = SignInAttempt._make(self, profile._id, meta["label"], meta["client_id"], reconsent, hint,
                                           baseline=(generation, meta["invalidated_through"]), was_fenced=fenced,
-                                          had_secure_record=(self._storage == "secure" and record is not None
+                                          had_persistent_record=(self._store.persistent and record is not None
                                                              and record.get("generation") == generation))
         with self._lock:
             closed = self._closed
@@ -1169,8 +1649,8 @@ class ChatGPTAccounts:
         else:
             try:
                 record = self._store.get(profile._id)
-            except _StorageError:
-                state = "secure_storage_unavailable"
+            except _StorageError as exc:
+                state = _storage_error(exc).reason
             if state is None:
                 state = _state(meta, record, profile._generation, time.time())
         if state == "incomplete_sign_out" and restart_safe is None:
@@ -1196,7 +1676,14 @@ class ChatGPTAccounts:
         deadline = time.monotonic() + timeout
         pid, generation = profile._id, profile._generation
         key = (pid, generation)
-        session_only = isinstance(self._store, _SessionStore)
+        session_only = not self._store.persistent
+        if session_only:
+            # A volatile rotation can hold the profile flock while waiting on the network.
+            # Metadata is replaced atomically and session cleanup mutates only this manager.
+            try:
+                _call_until(deadline, lambda: self._load_meta(pid))
+            except (ChatGPTAuthError, OSError, TimeoutError):
+                return SignOutResult(False, False, False, "local_cleanup_incomplete")
         session_revocation = None
         with self._lock:
             self._fenced.add(key)
@@ -1227,9 +1714,10 @@ class ChatGPTAccounts:
                 client_id = meta.get("client_id")
                 replaced = generation < meta["generation"]
                 invalidated = replaced
-                if not replaced and generation > 0:
+                if not replaced and (generation > 0 or self._storage == "file"):
                     try:
-                        meta = dict(meta, invalidated_through=generation, pending_cleanup=True)
+                        meta = dict(meta, invalidated_through=max(meta["invalidated_through"], generation, 1),
+                                    pending_cleanup=True)
                         self._metadata_io(deadline, lock_fd, lambda: self._write_meta(meta, deadline=deadline))
                         invalidated = True
                     except TimeoutError:
@@ -1237,13 +1725,17 @@ class ChatGPTAccounts:
                     except OSError:
                         pass
                 try:
-                    record = self._store.get(pid, deadline=deadline)
+                    record = self._metadata_io(deadline, lock_fd,
+                                               lambda: self._store.get(pid, deadline=deadline))
                 except _StorageError:
                     record = None
-                had_record = record is not None and record.get("generation") == generation
+                had_record = (not replaced and record is not None and record.get("generation") == generation
+                              and record.get("client_id") == client_id
+                              and record.get("subject") == meta.get("subject"))
                 token_ref = (record.get("refresh_token")
                              if had_record and not record.get("renewal_in_progress") else None)
-                deleted = self._delete_generation(pid, generation, deadline=deadline)
+                deleted = self._metadata_io(deadline, lock_fd,
+                                            lambda: self._delete_generation(meta, generation, deadline=deadline))
                 with self._lock:
                     quarantined = self._quarantine.get(pid)
                     if quarantined is not None and quarantined[0] == generation:
@@ -1290,9 +1782,15 @@ class ChatGPTAccounts:
                     self._session_revocations.pop(key, None)
         return not uncertain and self._revoke(token, client_id, deadline)
 
-    def _delete_generation(self, pid: str, generation: int, *, deadline: float | None = None) -> bool:
+    def _delete_generation(self, meta: dict, generation: int, *, deadline: float | None = None) -> bool:
         """Delete the secret record unless it belongs to a newer generation; True when verified absent."""
+        pid = meta["profile_id"]
         try:
+            if meta["generation"] > generation:
+                return True  # a newer committed registration owns the record and residue
+            if self._storage == "file":
+                self._store.delete(pid, registration=meta, deadline=deadline)
+                return True
             record = self._store.get(pid, deadline=deadline)
             if isinstance(record, dict) and isinstance(record.get("generation"), int) \
                     and record["generation"] > generation:
@@ -1441,9 +1939,13 @@ class ChatGPTAccounts:
             attempt._profile_id, attempt._new = pid, False
         else:
             pid = attempt._profile_id
-            meta = self._load_meta(pid)
-            if meta.get("client_id") != client_id:
-                raise _auth_error("callback client differs from the selected registration", "invalid_callback")
+            try:
+                with self._locked(pid, deadline, cancel=cancel):
+                    meta = self._load_meta(pid)
+                    if meta.get("client_id") != client_id:
+                        raise _auth_error("callback client differs from the selected registration", "invalid_callback")
+            except _LockTimeout:
+                raise _state_error("session_busy") from None
         subject = meta.get("subject")
         body = WebApplicationClient(client_id).prepare_request_body(
             code=code, redirect_uri=attempt._redirect_uri, include_client_id=True,
@@ -1487,6 +1989,8 @@ class ChatGPTAccounts:
                     if rechecked:
                         attempt._check_recheck_budget(caller_deadline, deadline, cancel)
                 meta = self._load_meta(pid)
+                if meta.get("client_id") != client_id:
+                    raise _auth_error("callback client differs from the selected registration", "invalid_callback")
                 previous = (pid, meta["generation"])
                 with self._lock:
                     self._check_open()
@@ -1496,7 +2000,8 @@ class ChatGPTAccounts:
                     fenced and not attempt._was_fenced
                 ):
                     raise _auth_error("the registration changed during sign-in", "sign_in_finished")
-                if attempt._had_secure_record:
+                current_record = None
+                if attempt._had_persistent_record:
                     current_record = self._read_record(pid)
                     if current_record is None or current_record.get("generation") != meta["generation"]:
                         raise _auth_error("credentials were removed during sign-in", "sign_in_finished")
@@ -1509,16 +2014,23 @@ class ChatGPTAccounts:
                     except ValueError:
                         raise _auth_error("access token expired before sign-in completed",
                                           "token_response_invalid") from None
-                    if not self._delete_generation(pid, meta["generation"]):
+                    if not self._delete_generation(meta, meta["generation"]):
                         raise _auth_error("an earlier sign-out left credentials behind; retry sign_out() for this "
                                           "registration first", "incomplete_sign_out")
                 generation = max(int(meta.get("generation") or 0), int(meta.get("invalidated_through") or 0)) + 1
+                since = generation
+                if (current_record and not fenced and not incomplete and not meta.get("pending_cleanup")
+                        and meta["generation"] > meta["invalidated_through"]
+                        and current_record.get("schema") == _SCHEMA
+                        and current_record.get("subject") == meta.get("subject") == claims["sub"]
+                        and current_record.get("client_id") == meta.get("client_id") == client_id):
+                    since = _selection_since(current_record) or generation
                 record = {"schema": _SCHEMA, "generation": generation, "version": 1, "subject": claims["sub"],
                           "client_id": client_id, "access_token": tokens.access_token,
                           "refresh_token": tokens.refresh_token, "id_token": tokens.id_token,
                           "scope": list(tokens.scope or ()),
                           "earliest_refresh_at": tokens.earliest_refresh_at, "renewal_in_progress": False,
-                          "unusable": False}
+                          "unusable": False, "selection_since": since}
                 try:
                     with attempt._lock, self._lock:
                         self._check_open()
@@ -1535,22 +2047,26 @@ class ChatGPTAccounts:
                                 or (key in self._fenced and not attempt._was_fenced)):
                             raise _auth_error("the sign-in attempt is no longer active", "sign_in_finished")
                         attempt._state = "committing"
-                        if isinstance(self._store, _SessionStore):
+                        if not self._store.persistent:
                             self._store.put(pid, record)
-                    if not isinstance(self._store, _SessionStore):
+                    if self._store.persistent:
                         self._store.put(pid, record)
                 except _StorageError as exc:
                     raise _storage_error(exc) from None
-                meta.update(subject=claims["sub"], email=email, name=name, generation=generation,
-                            pending_cleanup=False, client_id=client_id)
+                updated = dict(meta, subject=claims["sub"], email=email, name=name, generation=generation,
+                               pending_cleanup=False, client_id=client_id)
                 try:
-                    self._write_meta(meta)
+                    self._write_meta(updated)
                 except OSError:
-                    try:
-                        self._store.delete(pid)
-                    except _StorageError:
-                        pass
+                    if self._storage == "file":
+                        self._delete_generation(meta, meta["generation"])
+                    else:
+                        try:
+                            self._store.delete(pid)
+                        except _StorageError:
+                            pass
                     raise _auth_error("could not save the registration state", "state_write_failed") from None
+                meta = updated
         except _LockTimeout:
             if rechecked:
                 with attempt._lock:
@@ -1603,7 +2119,7 @@ class ChatGPTAccounts:
         _, WebApplicationClient = _deps()
         pid = profile._id
         def save(value: dict) -> None:
-            if isinstance(self._store, _SessionStore):
+            if not self._store.persistent:
                 with self._lock:
                     self._check_open()
                     key = (pid, profile._generation)
@@ -1682,6 +2198,10 @@ class ChatGPTAccounts:
                     self._quarantine[pid] = (profile._generation, tokens.refresh_token)
             raise _auth_error("renewed credentials could not be stored securely; sign in again",
                               "renewal_persist_failed") from None
+        with self._lock:
+            quarantined = self._quarantine.get(pid)
+            if quarantined is not None and quarantined[0] == profile._generation:
+                self._quarantine.pop(pid)
         if PLAN_SCOPE not in scope:
             raise _state_error("identity_only")
         return successor["access_token"]
@@ -1718,10 +2238,16 @@ def _wait_step(deadline: float, cancel: CancelHandle | None) -> None:
     time.sleep(max(0, min(0.02, deadline - time.monotonic())))
 
 
+def _selection_since(record: dict) -> int:
+    generation = record.get("generation")
+    since = record.get("selection_since", generation)
+    return since if type(generation) is int and type(since) is int and 1 <= since <= generation else 0
+
+
 def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
     """The credential state of one profile generation from committed metadata and its secret record."""
     invalidated = int(meta.get("invalidated_through") or 0)
-    if meta.get("pending_cleanup") and invalidated >= generation > 0:
+    if meta.get("pending_cleanup") and invalidated >= generation >= 0:
         return "incomplete_sign_out"
     if generation <= 0 or generation != meta.get("generation") or generation <= invalidated:
         return "signed_out"
@@ -1732,7 +2258,7 @@ def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
         return "reauthorization_required"  # fail closed; the record is left unchanged
     if record.get("generation") != generation:
         return "signed_out"
-    if record.get("unusable"):
+    if not _selection_since(record) or record.get("unusable"):
         return "reauthorization_required"
     if record.get("renewal_in_progress"):
         return "renewal_uncertain"
@@ -1752,6 +2278,7 @@ def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
 
 
 _STATE_ERRORS = {
+    "connection_changed": "The saved ChatGPT connection changed. Reload or save a new selection.",
     "signed_out": "this ChatGPT profile is signed out",
     "identity_only": "signed in, but ChatGPT plan usage was not granted; reauthorize with reconsent=True "
                      "only after the user asks",
@@ -1765,3 +2292,152 @@ _STATE_REASONS = {"identity_only": "plan_permission_missing"}
 def _state_error(state: str) -> ChatGPTAuthError:
     return _auth_error(_STATE_ERRORS.get(state, f"profile is not usable ({state})"),
                        _STATE_REASONS.get(state, state))
+
+
+_GUIDANCE_MESSAGES = {
+    "secure_storage_unavailable": (
+        "Secure storage is unavailable. Install modelSpell[chatgpt], start and unlock Linux Secret Service, "
+        "or choose Use this session to keep credentials in memory."
+    ),
+    "dependencies_missing": "Install modelSpell[chatgpt] to enable ChatGPT sign-in.",
+    "configuration": "Check the private ChatGPT state directory and the local platform setup.",
+    "unknown_profile": "Choose a listed ChatGPT account.",
+    "plan_permission_missing": "Grant ChatGPT plan access to this account.",
+    "signed_out": "Sign in to this ChatGPT account.",
+    "reauthorization_required": "Sign in again to this ChatGPT account.",
+    "renewal_uncertain": "The last renewal had an uncertain result. Sign in again.",
+    "renewal_persist_failed": "The renewed session could not be saved. Check storage and sign in again.",
+    "renewal_temporarily_unavailable": "ChatGPT session renewal is temporarily unavailable.",
+    "session_busy": "This ChatGPT account is busy. Wait for the current action to finish.",
+    "identity_mismatch": "The signed-in account differs from the selected account.",
+    "identity_invalid": "ChatGPT sign-in identity could not be verified.",
+    "incomplete_sign_out": "Retry sign-out to finish local cleanup.",
+    "consent_denied": "ChatGPT sign-in was declined or refused.",
+    "sign_in_expired": "ChatGPT sign-in expired. Start again.",
+    "sign_in_cancelled": "ChatGPT sign-in was cancelled.",
+    "sign_in_finished": "This ChatGPT sign-in is no longer active.",
+    "unusable_record": "This registration cannot be reused. Check the app's ChatGPT state.",
+    "not_eligible": "This account or workspace is ineligible for ChatGPT plan usage.",
+    "unsupported_capability": "ChatGPT refused this model or request capability.",
+    "route_not_supported": "ChatGPT refused this request on the plan route.",
+    "invalid_user": "ChatGPT refused this account. Check the selected account and sign-in status.",
+    "authorization_context": "ChatGPT refused the authorization context. Check the plan grant.",
+    "unauthorized": "The ChatGPT authorization was refused. Check the account and sign-in status.",
+    "auth_http_error": "The ChatGPT authorization service refused the request.",
+    "policy_restricted": "ChatGPT refused this request under its usage policy.",
+    "rate_limited": "ChatGPT is rate limiting requests. Try again later.",
+    "model_unavailable": "This ChatGPT model is unavailable. Choose a listed model.",
+    "temporarily_unavailable": "ChatGPT is temporarily unavailable. Try again later.",
+    "usage_limit": "The ChatGPT subscription usage limit was reached.",
+    "incomplete": "ChatGPT did not finish the response.",
+    "interrupted": "The ChatGPT response was interrupted.",
+    "unsupported_setting": "Remove the unsupported ChatGPT generation setting.",
+    "chatgpt_error": "The ChatGPT operation failed. Check the account or try again.",
+}
+
+
+_IDENTITY_DIAGNOSTICS = {
+    "signing_keys_unavailable": "Check connectivity to the sign-in service.",
+    "signing_key_or_signature_rejected": "Report the signing check to the maintainer.",
+    "issuer_mismatch": "Report the issuer check to the maintainer.",
+    "audience_mismatch": "Report whether this was a new or returning registration.",
+    "authorized_party_mismatch": "Report the authorized-party check to the maintainer.",
+    "nonce_invalid": "Start a fresh sign-in on this registration.",
+    "token_expired": "Compare UTC clocks before retrying.",
+    "token_not_yet_valid": "The token appears early relative to Linux. The cause is uncertain. "
+    "Check time synchronization and compare Windows and Linux UTC if using WSL2.",
+    "token_invalid": "Report the validation failure to the maintainer.",
+}
+_STORAGE_DIAGNOSTICS = {
+    "storage_dependencies_missing": "Install modelSpell[chatgpt] in the active environment.",
+    "session_bus_unavailable": "Check the Linux user session and D-Bus.",
+    "secret_service_unavailable": "Check that Linux Secret Service is running.",
+    "collection_locked": "Unlock your Linux Secret Service collection.",
+    "storage_unavailable": "Check Linux Secret Service access.",
+}
+_DIAGNOSTICS = {"identity_invalid": _IDENTITY_DIAGNOSTICS, "secure_storage_unavailable": _STORAGE_DIAGNOSTICS}
+_GUIDANCE_MESSAGES.update({
+    "discovery_invalid": "The sign-in service metadata failed validation.",
+    "transport_unavailable": "The sign-in service could not be reached. Check connectivity and retry.",
+    "token_exchange_failed": "The sign-in exchange failed. Start a fresh attempt.",
+    "invalid_grant": "The sign-in exchange was refused. Start a fresh attempt.",
+    "token_response_invalid": "The sign-in service returned an unusable response.",
+    "invalid_callback": "The local sign-in response was invalid.",
+    "sign_in_timeout": "Sign-in timed out. Start again.",
+})
+
+
+_GUIDANCE_MESSAGES.update({
+    "identity_only": "Signed in. Grant ChatGPT plan access to load models.",
+    "ready": "ChatGPT plan access is ready.",
+    "renewal_needed": "ChatGPT authorization will renew when needed.",
+    "file_storage_unavailable": "Private credential files are unavailable. Check ownership and permissions.",
+    "connection_unavailable": "The saved connection could not be read.",
+    "connection_changed": "The saved connection changed. Reload or save a new selection.",
+    "account_changed": "The ChatGPT connection changed. Reload the account.",
+    "model_required": "Choose and save a ChatGPT account and model.",
+    "state_directory": "Check the private ChatGPT state directory.",
+    "state_write_failed": "The registration could not be saved.",
+})
+_DIAGNOSTICS["file_storage_unavailable"] = {
+    "unsafe_path": "Choose a private, owner-only local directory.",
+    "unreadable_record": "The credential record could not be read.",
+    "storage_unavailable": "Check local storage access.",
+    "persistence_failed": "The credential write could not be confirmed.",
+}
+_STORAGE_FAILURES = frozenset({"secure_storage_unavailable", "file_storage_unavailable"})
+
+
+def account_guidance(*, status: ChatGPTStatus | None = None, profile_count: int | None = None,
+                     model_selected: bool = False, active: bool = False,
+                     error: Exception | None = None) -> AccountGuidance:
+    """Return display guidance from local observations and allowlisted failure categories."""
+    actions = ["choose_storage"]
+    state = status.credential_state if status else None
+    reason = state
+    diagnostic = None
+    if error is not None:
+        candidate = getattr(error, "reason", None)
+        if isinstance(candidate, str) and candidate in _GUIDANCE_MESSAGES:
+            reason = candidate
+        elif isinstance(error, (ConnectError, RequestTimeout)):
+            reason = "transport_unavailable"
+        elif isinstance(error, UnsupportedSetting):
+            reason = "unsupported_setting"
+        elif isinstance(error, ConfigError):
+            reason = "dependencies_missing" if str(error).startswith(_INSTALL) else "configuration"
+        else:
+            reason = "chatgpt_error"
+        diagnostic = getattr(error, "diagnostic", None)
+        if not isinstance(diagnostic, str) or diagnostic not in _DIAGNOSTICS.get(reason, {}):
+            diagnostic = None
+    if reason in _STORAGE_FAILURES:
+        actions.append("retry_storage")
+    elif error is not None or status is None and profile_count is None:
+        actions.append("retry_status")
+    if profile_count and error is None:
+        actions.append("select_profile")
+    if error is None:
+        if status is None and profile_count == 0:
+            actions.append("sign_in")
+        elif state in ("signed_out", "reauthorization_required", "renewal_uncertain"):
+            actions.append("reauthorize")
+        elif state == "identity_only":
+            actions.append("grant_access")
+        if status and status.plan_access_granted and state in ("ready", "renewal_needed"):
+            actions.append("list_models")
+            if model_selected:
+                actions.append("save")
+            if active:
+                actions.append("send")
+        if status:
+            actions.append("retry_cleanup" if state == "incomplete_sign_out" else "sign_out")
+    if error is not None and reason == "model_unavailable" and active:
+        actions.append("clear_selection")
+    message = _GUIDANCE_MESSAGES.get(reason, "Choose a ChatGPT account." if profile_count else
+                                     "Sign in to use ChatGPT subscription.")
+    if diagnostic:
+        message += " " + _DIAGNOSTICS[reason][diagnostic]
+    if status and state == "incomplete_sign_out" and status.sign_out_restart_safe is False:
+        message += " Restart safety is unconfirmed. Revoke access in ChatGPT usage settings and retry sign-out."
+    return AccountGuidance(tuple(actions), reason, diagnostic, message)

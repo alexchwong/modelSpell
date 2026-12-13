@@ -186,7 +186,9 @@ def test_k1_public_chatgpt_submodule():
     import modelspell.chatgpt as chatgpt
     assert chatgpt.__all__ == ["ChatGPTAccounts", "ChatGPTProfile", "ChatGPTStatus", "SignInAttempt",
                                "SignOutResult", "ChatGPTAuthError", "ChatGPTRequestError", "CREDENTIAL_STATES",
-                               "USAGE_SETTINGS_URL"]
+                               "USAGE_SETTINGS_URL", "StorageOption", "ConnectionRef", "ConnectionInfo",
+                               "ChatGPTConnection", "AccountGuidance", "storage_options", "connection_info",
+                               "clear_connection", "account_guidance"]
     assert issubclass(chatgpt.ChatGPTAuthError, modelspell.AuthError)
     assert issubclass(chatgpt.ChatGPTRequestError, modelspell.BackendError)
     assert [f.name for f in dataclasses.fields(chatgpt.SignOutResult)] == [
@@ -194,7 +196,36 @@ def test_k1_public_chatgpt_submodule():
     assert [f.name for f in dataclasses.fields(chatgpt.ChatGPTStatus)] == [
         "profile_id", "label", "signed_in", "plan_access_granted", "credential_state", "storage", "email", "name",
         "sign_out_restart_safe", "last_turn_at", "last_turn_model", "renewable"]
+    expected = {
+        "StorageOption": "id label persistent recommended disclosure prerequisites available",
+        "ConnectionRef": "storage profile_id generation model",
+        "ConnectionInfo": "first_use saved",
+        "ChatGPTConnection": "profile reference preference_updated",
+        "AccountGuidance": "actions reason diagnostic message",
+    }
+    for name, fields in expected.items():
+        item = getattr(chatgpt, name)
+        assert item.__dataclass_params__.frozen
+        assert [f.name for f in dataclasses.fields(item)] == fields.split()
+    assert chatgpt.CREDENTIAL_STATES[-1] == "file_storage_unavailable"
     assert "chatgpt" not in modelspell.__all__ and not hasattr(modelspell, "ChatGPTAccounts")
+
+
+def test_chatgpt_consumers_use_public_auth_api():
+    import ast
+
+    for path in (ROOT / "ui/server.py", ROOT / "examples/chatgpt_plan.py"):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                assert not any(name.name.startswith(("modelspell._plan", "modelspell._http",
+                                                     "modelspell._routes.chatgpt_plan")) for name in node.names)
+            if isinstance(node, ast.ImportFrom):
+                if node.module == "modelspell.chatgpt":
+                    assert all(not name.name.startswith("_") for name in node.names)
+                if node.module == "modelspell":
+                    assert not any(name.name in {"_plan", "_http", "_routes"} for name in node.names)
+                assert node.module not in {"modelspell._plan", "modelspell._http",
+                                           "modelspell._routes.chatgpt_plan"}
 
 
 def test_version_single_source():

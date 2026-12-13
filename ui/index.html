@@ -99,6 +99,7 @@
   <button id="send" class="primary">Send</button>
   <button id="stop" disabled>Stop</button>
   <span id="status"></span>
+  <p id="connection-notice" role="status"></p>
 </div>
 
 <div class="grid">
@@ -157,16 +158,14 @@
       </div>
       <fieldset id="chatgpt-storage-choices">
         <legend>ChatGPT credential storage</legend>
-        <button type="button" id="chatgpt-session" aria-pressed="false">This session</button>
-        <button type="button" id="chatgpt-secure" aria-pressed="false">Remember me</button>
-        <p>This session keeps credentials in memory until sign-out or exit, including when you switch modes. Private registration and verified account metadata may remain. Sign in again after exit. Exiting leaves remote consent active.</p>
-        <p>Remember me requires the Python storage clients, a D-Bus user session and an unlocked Linux Secret Service collection, such as GNOME Keyring.</p>
+        <div id="chatgpt-options"></div>
+        <p id="chatgpt-storage-details"></p>
       </fieldset>
       <p id="chatgpt-storage"></p>
       <p id="chatgpt-status" role="status"></p>
       <p id="chatgpt-clock" role="status"></p>
-      <button type="button" id="chatgpt-retry-secure" class="hidden">Retry secure storage</button>
-      <button type="button" id="chatgpt-use-session" class="hidden">Use this session</button>
+      <button type="button" id="chatgpt-retry-storage" class="hidden">Retry storage</button>
+      <button type="button" id="chatgpt-use-session" class="hidden"></button>
       <button type="button" id="chatgpt-retry-status" class="hidden">Retry status</button>
       <div class="row">
         <button type="button" id="chatgpt-sign-in">Sign in with ChatGPT</button>
@@ -223,7 +222,7 @@ async function api(path, body) {
     headers: { "X-Session-Token": TOKEN, "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body) });
   const j = await r.json();
-  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), {reason: j.reason, diagnostic: j.diagnostic, storage: j.storage, server_time_ms: j.server_time_ms});
+  if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), {reason: j.reason, diagnostic: j.diagnostic, storage: j.storage, server_time_ms: j.server_time_ms, actions: j.actions});
   return j;
 }
 
@@ -232,12 +231,13 @@ function setStatus(text, error = false) { $("status").textContent = text; $("sta
 function renderState() {
   $("version").textContent = state.version ? "v" + state.version : "";
   const parts = state.kind === CHATGPT
-    ? ["ChatGPT subscription", state.chatgpt_ready ? state.model : "Choose and save a model"]
+    ? ["ChatGPT subscription", state.chatgpt_account_label, state.model || "Choose and save a model"].filter(Boolean)
     : [state.kind, state.base_url || "(default URL)", state.model || "(no model)"];
   if (state.kind === "openrouter") parts.push(state.provider_mode === "manual" ? state.provider :
     state.provider_mode === "automatic" ? "Automatic " + state.provider_preset : "OpenRouter-managed");
   if (state.kind !== CHATGPT) parts.push(state.key_set ? "key: set" : "key: none");
   $("send").disabled = Boolean(controller || state.kind === CHATGPT && !state.chatgpt_ready);
+  $("connection-notice").textContent = state.chatgpt_connection_notice || "";
   $("summary").textContent = parts.join(" · ");
 }
 
@@ -258,20 +258,8 @@ function syncDialogVisibility() {
 // --- ChatGPT settings, browser authorization, and draft model selection ----------------------
 const CHATGPT = "chatgpt_plan";
 const PENDING_SIGN_IN = new Set(["starting", "pending", "finishing", "cancelling", "busy"]);
-const CHATGPT_STATUS = {
-  signed_out: "Sign in to use this account.",
-  identity_only: "Signed in. Grant ChatGPT plan access to load models.",
-  ready: "ChatGPT plan access is ready.",
-  renewal_needed: "ChatGPT authorization will renew when needed.",
-  renewal_uncertain: "The last renewal had an uncertain result. Sign in again.",
-  reauthorization_required: "Sign in again to use this account.",
-  secure_storage_unavailable: "Check that Linux Secret Service is running and accessible.",
-  incomplete_sign_out: "Local sign-out cleanup is incomplete. Retry sign-out."
-};
-const REFRESH_AUTH = new Set(["plan_permission_missing", "signed_out", "reauthorization_required",
-  "renewal_uncertain", "renewal_persist_failed", "secure_storage_unavailable", "account_changed",
-  "incomplete_sign_out", "model_required", "auth_http_error", "unauthorized",
-  "invalid_user", "authorization_context"]);
+const hasAction = (value, action) => value?.actions?.includes(action);
+const refreshRequested = value => ["retry_status", "retry_storage", "clear_selection"].some(action => hasAction(value, action));
 let chatDraft = null, dialogVersion = 0, legacyModelLoad = 0;
 
 function viewingChatGPT(draft) {
@@ -289,7 +277,39 @@ function chatGPTNotice(message, reason, diagnostic) {
   return code ? message + " (" + code + ")" : message;
 }
 
-const STORAGE_LABELS = {session: "This session", secure: "Remember me"};
+function paintStorageOptions(draft, locked) {
+  const options = state.chatgpt_storage_options || [];
+  const holder = $("chatgpt-options");
+  if (holder.options !== options) {
+    holder.replaceChildren();
+    holder.options = options;
+    for (const option of options) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.id = "chatgpt-" + option.id;
+      button.textContent = option.label;
+      button.setAttribute("aria-describedby", "chatgpt-storage-details");
+      button.onclick = () => selectChatGPTMode(option.id);
+      holder.append(button);
+    }
+  }
+  for (const [index, option] of options.entries()) {
+    const button = holder.children[index];
+    button.setAttribute("aria-pressed", String(draft.mode === option.id));
+    button.disabled = locked || draft.mode === option.id || option.available === false;
+  }
+  const mode = options.find(option => option.id === draft.mode);
+  const saved = options.find(option => option.id === state.chatgpt_saved_storage);
+  $("chatgpt-storage-details").textContent = [mode?.disclosure, mode?.prerequisites].filter(Boolean).join(" ");
+  $("chatgpt-storage").textContent = mode && saved && mode.id !== saved.id
+    ? "Editing " + mode.label + ". Saved connection uses " + saved.label + "." : "";
+  const temporary = options.find(option => !option.persistent && option.id !== mode?.id);
+  const shortcut = $("chatgpt-use-session");
+  shortcut.classList.toggle("hidden", !temporary || !hasAction(draft.guidance, "retry_storage"));
+  shortcut.disabled = locked;
+  shortcut.textContent = temporary ? "Use " + temporary.label.toLowerCase() : "";
+  shortcut.onclick = temporary ? () => selectChatGPTMode(temporary.id) : null;
+}
 
 function clockSample() {
   return [Date.now(), globalThis.performance?.now()];
@@ -321,20 +341,16 @@ function renderChatGPT(draft) {
   const phase = draft.attempt?.state;
   const waiting = Boolean(draft.attempt && (!phase || PENDING_SIGN_IN.has(phase)));
   const locked = selectionLocked(draft);
-  const storageFailed = draft.mode === "secure" && (draft.storageFailed
-    || account?.credential_state === "secure_storage_unavailable");
+  const guidance = draft.guidance;
   const ownAttempt = waiting && (!draft.attempt.profile_id || draft.attempt.profile_id === account?.id);
   const signingOut = draft.signingOut || account?.signing_out;
   const reconcile = draft.reconcile;
-  const ready = account?.plan_access_granted && !signingOut;
-  const needsConsent = account?.credential_state === "identity_only";
-  const needsSignIn = ["signed_out", "reauthorization_required", "renewal_uncertain"].includes(account?.credential_state);
-  const retrySignOut = account?.credential_state === "incomplete_sign_out" || draft.retrySignOut;
-  const canChooseAccount = draft.loaded && draft.profiles.length > 0;
+  const ready = hasAction(guidance, "list_models") && !signingOut;
+  const needsConsent = hasAction(guidance, "grant_access");
+  const needsSignIn = hasAction(guidance, "sign_in") || hasAction(guidance, "reauthorize");
+  const retrySignOut = hasAction(guidance, "retry_cleanup");
   let status = !draft.mode ? "Choose how to keep your ChatGPT credentials." :
-    !draft.loaded ? "Loading ChatGPT accounts…" : account
-    ? CHATGPT_STATUS[account.credential_state] || "Check this ChatGPT account."
-    : draft.profiles.length ? "Choose a ChatGPT account." : "Sign in to use ChatGPT subscription.";
+    guidance?.message || "Loading ChatGPT accounts…";
   if (draft.otherModeBusy) status = "A sign-in is active in the other storage mode.";
   if (waiting) {
     status = { pending: "Complete sign-in in your browser.", finishing: "Checking authorization…",
@@ -342,38 +358,25 @@ function renderChatGPT(draft) {
     if (phase === "finishing" && draft.attempt.time_recheck === "waiting") status = "Checking token time…";
     if (draft.pollFailed) status += " Status is temporarily unavailable. Retrying…";
   }
-  if (account?.credential_state === "incomplete_sign_out" && account.restart_safe === false)
-    status += " Restart safety is unconfirmed.";
   if (signingOut) status = "Signing out…";
   if (draft.loading) status += " Loading model catalog…";
-  const saved = state.chatgpt_saved_storage;
-  $("chatgpt-storage").textContent = saved && draft.mode && saved !== draft.mode
-    ? "Editing " + STORAGE_LABELS[draft.mode] + ". Saved connection uses " + STORAGE_LABELS[saved] + "."
-    : "";
-  for (const mode of Object.keys(STORAGE_LABELS)) {
-    const button = $("chatgpt-" + mode);
-    button.setAttribute("aria-pressed", String(draft.mode === mode));
-    button.disabled = locked || draft.mode === mode;
-  }
+  paintStorageOptions(draft, locked);
   $("kind").disabled = locked;
-  if (storageFailed && !waiting && !signingOut && !draft.notice)
-    status = chatGPTNotice(status, "secure_storage_unavailable");
+  if (hasAction(guidance, "retry_storage") && !waiting && !signingOut && !draft.notice)
+    status = chatGPTNotice(status, guidance.reason, guidance.diagnostic);
   $("chatgpt-status").textContent = waiting ? status : draft.notice || status;
   $("chatgpt-clock").textContent = [
     clockAdvice(draft.browserOffset, "this browser"),
     clockAdvice(draft.attempt ? draft.attempt.clock_offset_seconds : draft.serviceOffset, "the sign-in service")
   ].filter(Boolean).join(" ");
   $("chatgpt-retry-status").classList.toggle("hidden", reconcile !== "failed" && !draft.otherModeBusy
-    && !(draft.statusFailed && !storageFailed));
+    && !hasAction(guidance, "retry_status"));
   $("chatgpt-retry-status").disabled = locked;
-  for (const id of ["chatgpt-retry-secure", "chatgpt-use-session"]) {
-    $(id).classList.toggle("hidden", !storageFailed);
-    $(id).disabled = locked;
-  }
-  $("chatgpt-profile-row").classList.toggle("hidden", !canChooseAccount);
-  $("chatgpt-profile").disabled = locked || draft.profiles.length < 2;
-  $("chatgpt-sign-in").classList.toggle("hidden", !draft.loaded || Boolean(account && !needsSignIn)
-    || Boolean(!account && draft.profiles.length));
+  $("chatgpt-retry-storage").classList.toggle("hidden", !hasAction(guidance, "retry_storage"));
+  $("chatgpt-retry-storage").disabled = locked;
+  $("chatgpt-profile-row").classList.toggle("hidden", !draft.loaded || !draft.profiles.length);
+  $("chatgpt-profile").disabled = locked || !hasAction(guidance, "select_profile") || draft.profiles.length < 2;
+  $("chatgpt-sign-in").classList.toggle("hidden", !needsSignIn);
   $("chatgpt-sign-in").textContent = account ? "Sign in again" : "Sign in with ChatGPT";
   $("chatgpt-sign-in").disabled = locked || retrySignOut || Boolean(reconcile) || draft.statusFailed
     || draft.otherModeBusy;
@@ -383,12 +386,12 @@ function renderChatGPT(draft) {
   $("chatgpt-open").classList.toggle("hidden", !(ownAttempt && phase === "pending"));
   $("chatgpt-cancel").classList.toggle("hidden", !(ownAttempt && phase && phase !== "busy"));
   $("chatgpt-cancel").disabled = phase === "cancelling";
-  $("chatgpt-sign-out").classList.toggle("hidden", !account || (account.credential_state === "signed_out" && !retrySignOut));
+  $("chatgpt-sign-out").classList.toggle("hidden", !retrySignOut && !hasAction(guidance, "sign_out"));
   $("chatgpt-sign-out").disabled = locked;
   $("chatgpt-sign-out").textContent = retrySignOut ? "Retry sign-out" : "Sign out";
   $("load-models").disabled = !ready || locked || draft.loading;
   $("chatgpt-model").disabled = !ready || locked || !draft.catalog;
-  $("save").disabled = $("chatgpt-model").disabled || !$("chatgpt-model").value || draft.saving;
+  $("save").disabled = $("chatgpt-model").disabled || !hasAction(guidance, "save") || !$("chatgpt-model").value || draft.saving;
 }
 
 async function loadChatGPTStatus(draft, profileId = "", { discover = true, reconcile = false } = {}) {
@@ -396,13 +399,14 @@ async function loadChatGPTStatus(draft, profileId = "", { discover = true, recon
   const request = ++draft.statusRequest;
   const query = new URLSearchParams({storage: draft.mode});
   if (profileId) query.set("profile_id", profileId);
+  if (profileId && profileId === draft.account?.id && draft.selectedModel) query.set("model_selected", "1");
   const start = clockSample();
   try {
     const snapshot = await api("/api/chatgpt/status?" + query);
     if (!viewingChatGPT(draft) || request !== draft.statusRequest) return;
     draft.browserOffset = browserClockOffset(snapshot.server_time_ms, start, clockSample());
     draft.statusFailed = false;
-    if (!draft.preserveNotice) draft.storageFailed = false;
+    if (!draft.preserveNotice || !hasAction(draft.guidance, "retry_storage")) draft.guidance = snapshot.guidance;
     draft.otherModeBusy = snapshot.other_mode_busy;
     const previous = draft.account?.id;
     draft.profiles = snapshot.profiles;
@@ -424,14 +428,14 @@ async function loadChatGPTStatus(draft, profileId = "", { discover = true, recon
       draft.attemptAccount = draft.account?.id;
       pollChatGPTSignIn(draft, draft.attempt.id);
     }
-    if (draft.account?.plan_access_granted && discover && !draft.attempt) loadChatGPTModels(draft);
-    if (!draft.account?.plan_access_granted && draft.catalog) clearChatGPTCatalog(draft);
+    if (hasAction(draft.guidance, "list_models") && discover && !draft.attempt) loadChatGPTModels(draft);
+    if (!hasAction(draft.guidance, "list_models") && draft.catalog) clearChatGPTCatalog(draft);
     renderChatGPT(draft);
   } catch (error) {
     if (!viewingChatGPT(draft) || request !== draft.statusRequest) return;
     draft.browserOffset = browserClockOffset(error.server_time_ms, start, clockSample());
     draft.statusFailed = true;
-    draft.storageFailed = error.reason === "secure_storage_unavailable";
+    draft.guidance = {actions: error.actions || ["retry_status"], reason: error.reason, message: error.message};
     clearChatGPTCatalog(draft);
     draft.loading = false;
     if (reconcile) {
@@ -451,7 +455,7 @@ async function reconcileChatGPTStatus(draft) {
 
 async function loadChatGPTModels(draft) {
   const account = draft.account?.id;
-  if (!account || !draft.account.plan_access_granted || draft.signingOut) return;
+  if (!account || !hasAction(draft.guidance, "list_models") || draft.signingOut) return;
   const previous = draft.selectedModel ?? (state.profile_id === account && state.chatgpt_saved_storage === draft.mode
     ? state.model : "");
   clearChatGPTCatalog(draft);
@@ -470,10 +474,11 @@ async function loadChatGPTModels(draft) {
     draft.selectedModel = $("chatgpt-model").value;
     settingsMsg(!models.length ? "No models listed for this account." : previous && !available
       ? "The previous model is no longer listed. Choose another model." : "");
+    await loadChatGPTStatus(draft, account, {discover: false});
   } catch (error) {
     if (!current()) return;
     settingsMsg(error.message);
-    if (REFRESH_AUTH.has(error.reason)) loadChatGPTStatus(draft, account, {discover: false});
+    if (refreshRequested(error)) loadChatGPTStatus(draft, account, {discover: false});
   } finally {
     if (current()) {
       draft.loading = false;
@@ -486,7 +491,8 @@ function openChatGPTAuthorization(intent) {
   const draft = chatDraft;
   if (!viewingChatGPT(draft) || !draft.mode) return;
   if (intent !== "open" && (selectionLocked(draft) || draft.reconcile || draft.statusFailed
-    || draft.otherModeBusy || !draft.loaded)) return;
+    || draft.otherModeBusy || !draft.loaded || !(intent === "consent" ? hasAction(draft.guidance, "grant_access")
+      : hasAction(draft.guidance, "sign_in") || hasAction(draft.guidance, "reauthorize")))) return;
   if (intent !== "open") {
     draft.attempt = { id: crypto.randomUUID(), profile_id: draft.account?.id };
     draft.attemptAccount = draft.account?.id;
@@ -542,14 +548,14 @@ async function pollChatGPTSignIn(draft, id) {
         const selected = sameAccount ? attempt.profile_id : draft.account?.id;
         await loadChatGPTStatus(draft, selected, {discover: sameAccount, reconcile: true});
         if (viewingChatGPT(draft) && sameAccount && draft.account?.signed_in && attempt.time_recheck === "rechecked") {
-          draft.notice = "Token time rechecked. " + CHATGPT_STATUS[draft.account.credential_state];
+          draft.notice = "Token time rechecked. " + (draft.guidance?.message || "");
         }
       } else {
         if (sameAccount) {
           draft.notice = chatGPTNotice(attempt.error || (attempt.state === "busy" ? "Another sign-in is already active."
             : "The sign-in tab did not start authorization. Try signing in again."), attempt.reason, attempt.diagnostic);
           draft.preserveNotice = true;
-          draft.storageFailed = attempt.reason === "secure_storage_unavailable";
+          draft.guidance = {actions: attempt.actions || [], reason: attempt.reason, message: attempt.error};
           await reconcileChatGPTStatus(draft);
         }
       }
@@ -572,7 +578,7 @@ function enterConnectionSettings() {
   settingsMsg("");
   syncDialogVisibility();
   if ($("kind").value !== CHATGPT) return;
-  selectChatGPTMode(state.chatgpt_saved_storage ?? state.chatgpt_initial_storage);
+  selectChatGPTMode(state.chatgpt_draft_override ?? state.chatgpt_saved_storage ?? state.chatgpt_initial_storage);
 }
 
 function selectChatGPTMode(mode) {
@@ -602,16 +608,14 @@ async function refreshSavedState() {
   }
 }
 
-$("chatgpt-session").onclick = $("chatgpt-use-session").onclick = () => selectChatGPTMode("session");
-$("chatgpt-secure").onclick = () => selectChatGPTMode("secure");
-$("chatgpt-retry-secure").onclick = $("chatgpt-retry-status").onclick = () => {
+$("chatgpt-retry-storage").onclick = $("chatgpt-retry-status").onclick = () => {
   const draft = chatDraft;
   if (viewingChatGPT(draft) && !selectionLocked(draft)) {
     if (draft.reconcile === "failed") reconcileChatGPTStatus(draft);
     else {
       draft.notice = "";
       draft.preserveNotice = false;
-      draft.storageFailed = false;
+      draft.guidance = null;
       loadChatGPTStatus(draft, draft.account?.id, {discover: false});
     }
   }
@@ -624,7 +628,7 @@ $("chatgpt-profile").onchange = () => {
   draft.notice = "";
   draft.preserveNotice = false;
   draft.serviceOffset = null;
-  draft.retrySignOut = false;
+  draft.guidance = null;
   draft.selectedModel = "";
   draft.loading = false;
   clearChatGPTCatalog(draft);
@@ -635,6 +639,7 @@ $("chatgpt-profile").onchange = () => {
 $("chatgpt-model").onchange = () => {
   chatDraft.selectedModel = $("chatgpt-model").value;
   renderChatGPT(chatDraft);
+  loadChatGPTStatus(chatDraft, chatDraft.account?.id, {discover: false});
 };
 $("chatgpt-sign-in").onclick = () => openChatGPTAuthorization("sign_in");
 $("chatgpt-consent").onclick = () => openChatGPTAuthorization("consent");
@@ -674,12 +679,12 @@ $("chatgpt-sign-out").onclick = async () => {
   try {
     const result = await api("/api/chatgpt/sign-out", {storage: draft.mode, profile_id: account});
     if (!viewingChatGPT(draft)) return;
-    draft.retrySignOut = !result.local_cleared || !result.restart_safe;
     draft.notice = [
       result.local_cleared ? "Local credentials cleared." : "Local cleanup is incomplete. Retry sign-out.",
       result.restart_safe ? "Restart is safe." : "Restart safety is unconfirmed. Retry sign-out.",
-      result.remote_confirmed ? "Remote revocation confirmed." : "Remote revocation is unconfirmed."
-    ].join(" ");
+      result.remote_confirmed ? "Remote revocation confirmed." : "Remote revocation is unconfirmed. Check ChatGPT usage settings.",
+      result.preference_warning
+    ].filter(Boolean).join(" ");
   } catch (error) {
     if (viewingChatGPT(draft)) draft.notice = error.message;
   } finally {
@@ -853,7 +858,7 @@ async function send() {
         chatgpt_connection_id: state.chatgpt_connection_id }) });
     if (!r.ok) {
       const error = await r.json();
-      throw Object.assign(new Error(error.error || r.statusText), {reason: error.reason});
+      throw Object.assign(new Error(error.error || r.statusText), {reason: error.reason, actions: error.actions});
     }
     const reader = r.body.getReader(), decoder = new TextDecoder();
     let buffer = "";
@@ -882,13 +887,13 @@ async function send() {
             res.cost != null ? `$${res.cost.toFixed(6)}` : null, res.provider].filter(Boolean).join(" · "), res.truncated);
         } else if (ev.type === "error") {
           setStatus(ev.error, true);
-          if (REFRESH_AUTH.has(ev.reason)) refreshSavedState();
+          if (refreshRequested(ev)) refreshSavedState();
         }
       }
     }
   } catch (e) {
     setStatus(e.name === "AbortError" ? "stopped (the connection was closed)" : e.message, e.name !== "AbortError");
-    if (REFRESH_AUTH.has(e.reason)) refreshSavedState();
+    if (refreshRequested(e)) refreshSavedState();
   } finally {
     $("stop").disabled = true; controller = null; requestId = null;
     renderState();

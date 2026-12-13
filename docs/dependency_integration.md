@@ -58,7 +58,7 @@ print(complete(endpoint, model_id, "Reply with a short greeting.").text)
 
 ### Own the account manager and choose a registration
 
-Give each app a stable, user-visible name and an absolute, private configuration directory dedicated to that app. The CLI uses `modelSpell trial` and the UI uses `modelSpell developer UI`. A downstream app supplies its own name, such as `agentSpell`. For a new registration the manager sends that name as a hint. OpenAI controls how it appears on the consent screen. Keep the established name when reopening a directory because ModelSpell verifies the directory's app binding. On Linux, the default `secure` storage requires a D-Bus user session, an available Secret Service and an unlocked collection. Offer `session` only by explicit choice. It uses the same Python extra and needs no desktop keyring. Session credentials stay in memory and require sign-in after restart, even when registration metadata survives. Secure credentials can be reused after restart if the session is still usable. The recorded host evidence is in the [ChatGPT plan acceptance notes](../tests/fixtures/README.md#chatgpt-plan-042-11-dec-2026).
+Give each app a stable, user-visible name and an absolute, private configuration directory dedicated to that app. The CLI uses `modelSpell trial` and the UI uses `modelSpell developer UI`. A downstream app supplies its own name, such as `agentSpell`. For a new registration the manager sends that name as a hint. OpenAI controls how it appears on the consent screen. Keep the established name when reopening a directory because ModelSpell verifies the directory's app binding. On Linux, the default `secure` storage requires a D-Bus user session, an available Secret Service and an unlocked collection. `storage_options()` recommends `file` for consumers offering choices. Show the plaintext and WSL2 disclosure before file sign-in. Keep `session` an explicit choice. It uses the same Python extra and needs no desktop keyring. Session credentials stay in memory and require sign-in after restart, even when registration metadata survives. Secure credentials can be reused after restart if the session is still usable. The recorded host evidence is in the [ChatGPT plan acceptance notes](../tests/fixtures/README.md#chatgpt-plan-042-11-dec-2026).
 
 ```python
 from pathlib import Path
@@ -74,7 +74,7 @@ profiles = {profile.id: profile for profile in accounts.list_profiles()}
 # Use accounts.close() at shutdown to clear session credentials.
 ```
 
-Obtain registrations from `accounts.list_profiles()`. An app may remember a profile's opaque `id` in private settings and match it to a fresh handle on restart. Ask the user to choose if several registrations are listed and there is no usable remembered selection. A handle belongs to the manager that issued it. For the local UI's lazy setup and selection, see `ChatGPTUI.account_manager()` and `ChatGPTUI.status()` in [the UI server](../ui/server.py).
+List registrations with `accounts.list_profiles()`. Use `accounts.resolve_profile(profile_id)` to open an exact ID independently of enumeration. Ask the user to choose if several registrations are listed and there is no usable remembered selection. A handle belongs to the manager that issued it. For the local UI's lazy setup and selection, see `ChatGPTUI.account_manager()` and `ChatGPTUI.status()` in [the UI server](../ui/server.py).
 
 ### Authorize in the browser
 
@@ -152,7 +152,29 @@ Call `send_chatgpt()` only after the user picks a model and chooses to send. Cre
 
 ### Handle errors and sign out
 
-Use `ChatGPTAuthError.reason` and `ChatGPTRequestError.reason` to select actionable messages. Optionally refine the auth message using an allowlisted `getattr(exc, "diagnostic", None)` value for the matching reason, such as `nonce_invalid` for `identity_invalid`. Fall back to the reason when the diagnostic is absent or unfamiliar. Keep raw claims, error text and authorization URLs out of reports. See `chatgpt_error` and `ChatGPTUIError.payload` in [the developer UI server](../ui/server.py) for the allowlist and safe serialization. Missing optional packages need `modelSpell[chatgpt]`. After a secure-storage failure, offer a retry or an explicit choice of a separate session manager in the same process. A missing grant needs consent; an expired or uncertain session needs reauthorization. For a quota or entitlement refusal, surface the issue and keep account and model changes explicit.
+Use `account_guidance(status=accounts.status(profile), model_selected=True)` to render controls. On failure call `account_guidance(error=exc)` for allowlisted guidance. Show local sign-out cleanup, restart safety and remote confirmation separately. Never show raw exceptions or authorization data in reports.
+
+
+### Remembering a ChatGPT connection
+
+Use the application’s stable name and absolute private state directory for all operations. Save an explicit selection with `accounts.save_connection(profile, model)`. Check `preference_updated` and tell the user if the current selection might be lost on restart. A saved reference grants no access by itself.
+
+```python
+from modelspell import Endpoint
+from modelspell.chatgpt import ChatGPTAccounts, connection_info
+
+app = "My App"
+saved = connection_info(app, state_dir=state_dir).saved
+if saved is not None:
+    with ChatGPTAccounts(app, state_dir=state_dir, storage=saved.storage) as accounts:
+        binding = accounts.restore_connection(saved)
+        if binding is not None:
+            endpoint = Endpoint(kind="chatgpt_plan", profile=binding.profile)
+            model = binding.reference.model
+            # Use endpoint and model with complete() after the user chooses Send.
+```
+
+Restore does local validation without a catalog call or automatic sign-in. Handle failures through `account_guidance`. After verified reauthorization of the same registration, call restore again to obtain a fresh handle. When a model is refused as unavailable, drop only its selection and ask for a new model. Call `clear_connection(app, state_dir=state_dir, match=binding.reference)` after sign-out or when removing that selection. Keep the directory private and use the Linux filesystem on WSL2.
 
 On sign-out, disable that account's active connection and call `accounts.sign_out(profile)`. Inspect `local_cleared`, `restart_safe`, and `remote_confirmed` separately. Retry incomplete local cleanup and show when remote revocation is unconfirmed. Close the manager at application shutdown. The library handles credential storage and renewal, while the app owns account choice, request context, and user actions. See `Handler._chatgpt_sign_out()` and `ChatGPTUI.close()` in [the UI server](../ui/server.py).
 

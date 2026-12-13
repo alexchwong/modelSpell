@@ -323,3 +323,8 @@ Decisions recorded during implementation, within that spec:
   limits. Renewal holds its per-registration lock and preserves the uncertainty marker on failure.
 - Installed-wheel sign-in and rotating renewal both exercise a real wait offline with signed
   synthetic tokens. [Approved v3.1 spec](https://github.com/alexchwong/modelSpell/blob/dd2f91ef50497b31a7916f5755a67e64f1d89986/docs/modelSpell_chatgpt_frictionless_auth_v3.1.md.txt)
+
+
+## Persistent ChatGPT login
+
+`modelSpell/chatgpt-persistence v2` adds a file store to the existing account manager. It keeps credentials and connection preferences separate. The public API supplies storage choices and recovery actions to the developer UI and trial CLI. See the [persistence amendment](modelspell_chatgpt_login_diagnostics_amendment_v1.md#persistent-login-and-saved-connections).

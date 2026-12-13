@@ -6,6 +6,8 @@ behavioural contract is `docs/modelspell_v1_spec_v9.md`, with the 0.4.2 ChatGPT 
 `.clinerules`. Nothing in this guide, `.clinerules`, `tests/`, `ui/`, `scripts/`, `examples/`
 or `docs/` ships in the release wheel.
 
+The [ChatGPT persistence amendment](docs/modelspell_chatgpt_login_diagnostics_amendment_v1.md#persistent-login-and-saved-connections) updates storage, selection and recovery. See the maintained amendments for current behavior.
+
 ## Quick start
 
 From the repository root:
@@ -294,7 +296,7 @@ its result. The receipt page and consent email only establish their respective s
 | Mode | Permissions and outcome |
 | --- | --- |
 | `--auth-only` | Owner-operated login with secure or explicit session storage. No catalog or model call. |
-| `--verify-saved --profile-id ID` | Secure credentials only. Lists the catalog once, can renew when due, and never prompts or opens a browser. |
+| `--verify-saved --profile-id ID` | File or secure credentials. Lists the catalog once, can renew when due, and never prompts or opens a browser. |
 | `--verify-saved --profile-id ID --model SLUG --allow-inference` | Adds up to five model calls using that exact listed slug. Authorize usage separately. |
 | Legacy invocation | Selecting a model runs the full inference exercise. `--sign-out` is available at the end. |
 
@@ -318,7 +320,7 @@ return to the WSL2 loopback listener. Keep the listener local.
    failed after registration, select the printed local ID and retry with `--auth-only --profile-id ID`
    in that app, directory and storage mode. Follow the fixed diagnostic. If secure storage is blocked,
    install the extra in the active venv and check the Linux user bus, Secret Service and collection
-   lock as indicated. Record any unresolved prerequisite. For a separate session smoke test use
+   lock as indicated. Record any unresolved prerequisite. On a separate private Linux filesystem, use `--storage file` for persistent verification without Secret Service. For a session smoke test use
    `--storage session` and separate private state. Session credentials clear on exit. Registration
    metadata and remote consent may remain. Session mode cannot verify restart persistence.
 
@@ -427,7 +429,7 @@ caps and timings are constants, so records compare across runs.
 ## Developer test UI
 
 ```bash
-python -m ui [--port N] [--no-browser] [--chatgpt-state-dir PATH] [--chatgpt-storage secure|session]
+python -m ui [--port N] [--no-browser] [--chatgpt-state-dir PATH] [--chatgpt-storage file|secure|session]
 ```
 
 It prints a `http://127.0.0.1:<port>/?t=<token>` address and opens it. The server:
@@ -439,11 +441,11 @@ It prints a `http://127.0.0.1:<port>/?t=<token>` address and opens it. The serve
   applies, e.g. `OPENROUTER_API_KEY`);
 - always streams, and shows the full `Result` as JSON under the output.
 
-**ChatGPT subscription.** Install `.[dev,chatgpt]`, launch the UI, then choose **ChatGPT subscription** under **Model source**. Its private state defaults to `modelspell-ui` under an absolute `XDG_CONFIG_HOME` or `~/.config`. Pass an absolute `--chatgpt-state-dir` to use a separate directory. An unflagged launch asks for **This session** or **Remember me** before initializing a manager. Use `--chatgpt-storage session` or `secure` to preselect a switchable mode. The secure mode uses unlocked Linux Secret Service. **Retry secure storage** and **Use this session** are available in settings after secure storage fails. Switching modes preserves the saved connection until Save. On a secure restart, reopen ChatGPT settings to reuse a valid registration and select a model again. The account label, plan grant, and catalog are separate from the connection activated by **Save**. Use **Send** for inference and **Stop** for cancellation. ChatGPT uses its plan profile and the fixed service endpoint. See the [dependency integration guide](docs/dependency_integration.md) for the public API and links to this implementation.
+**ChatGPT subscription.** Install `.[dev,chatgpt]`, launch the UI and choose **ChatGPT subscription** in Model settings. State lives in `modelspell-ui` under absolute `XDG_CONFIG_HOME` or `~/.config`. Use `--chatgpt-state-dir` with an absolute private directory to isolate a trial. A fresh setup preselects **Remember me on this device** and displays the file disclosure before sign-in. The UI obtains storage descriptors and recovery actions from `modelspell.chatgpt`. `--chatgpt-storage file|secure|session` sets the draft mode. A valid saved binding still controls Send. Save remembers the account and model for file or secure mode. Saving a session connection or selecting another model source clears the previous preference. Restart uses local state and Send uses the exact restored model through `complete()`. See the [dependency guide](docs/dependency_integration.md#remembering-a-chatgpt-connection).
 
 **Model settings vs generation settings.** The *Model settings* dialog holds what identifies the
 model and how to reach it: model source, model ID, and the source's account or endpoint settings. These are
-held once per process and shared by every tab. Every generation setting lives in the **request
+shared by every tab. Saved ChatGPT selections can survive restart in persistent modes. Every generation setting lives in the **request
 panel** under the input and is sent with each request: reasoning, temperature and max tokens
 always visible; top-p, top-k, min-p, repetition/presence/frequency penalty, seed and stop sequences
 under *Advanced* (collapsed, with a count such as "Advanced (3 set, 1 not sent)").
@@ -512,7 +514,7 @@ or a fake one:
 
 ### ChatGPT UI acceptance
 
-Run `python -m pytest tests/test_ui.py tests/test_ui_chatgpt.py` with `.[dev,chatgpt]`. The ChatGPT tests use the synthetic OpenAI and Secret Service fixtures, verify local authorization and cancellation, and cover registration reuse, storage, discovery, streamed dispatch, and the sign-out/Save race.
+Run `python -m pytest tests/test_ui.py tests/test_ui_chatgpt.py tests/test_chatgpt_persistence.py` with `.[dev,chatgpt]`. The ChatGPT tests use the synthetic OpenAI and Secret Service fixtures, verify local authorization and cancellation, and cover registration reuse, storage, discovery, streamed dispatch, and the sign-out/Save race.
 
 On Ubuntu Python 3.13 run the headless chooser, retry, stale-status, storage recovery and streaming checks
 with the dedicated test-only pin. Dependency installation may require system package privileges. The browser uses generated
@@ -535,9 +537,9 @@ For a browser check, start the real `UIServer` and the `FakeOpenAI` and `FakeKey
 
 1. Select ChatGPT and verify its controls, a separate browser tab with no opener or outbound UI-token referrer, and **Open authorization** on the same pending attempt. Complete the synthetic callback and confirm the original page updates without reload. Verify Cancel and expiry return the controls to a usable state.
 2. Reopen the dialog while sign-in or a catalog request is pending. Switch mode while a catalog request is pending. Confirm late results leave the current draft and saved connection alone. Exercise an empty catalog and a previously chosen model that disappears.
-3. Save a model, send against the fake, and use Stop. Verify reasoning **off** and generic owner checks are unavailable. Sign out and check all three outcomes. Restart with the same fake secure store and verify authorization is available when reopening ChatGPT settings, after selecting **Remember me**, with a fresh model selection required.
+3. Save a model, send against the fake, and use Stop. Verify reasoning **off** and generic owner checks are unavailable. Restart with the same file or fake secure store. Verify the exact model is restored with no provider requests at startup or catalog preflight on Send. Sign out and check all three outcomes. Repeat with session mode and verify that restart requires sign-in.
 
-With explicit account and inference authorization, repeat the real UI flow on Linux with secure storage. Choose a listed model and use non-sensitive prompts to check streaming and Stop. Restart and verify secure sign-in restoration, then sign out. Record the checkout, platform, browser, storage, model, and outcomes. Verify the loopback browser handoff on WSL2 before claiming support there. The [L01–L06 library acceptance](#chatgpt-plan-live-acceptance-042-l01l06) remains separate.
+With explicit account and inference authorization, repeat the real UI flow with file storage on Linux and WSL2, and with secure storage where qualified. Choose a listed model and use non-sensitive prompts to check streaming and Stop. Restart and verify both sign-in and model restoration, then sign out and verify cleanup after restart. Record the checkout, platform, browser, storage, model, and outcomes. Verify the loopback browser handoff on WSL2 before claiming support there. The [L01–L06 library acceptance](#chatgpt-plan-live-acceptance-042-l01l06) remains separate.
 
 ## Changing behaviour
 

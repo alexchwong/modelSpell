@@ -1,5 +1,6 @@
 """Offline UI acceptance for the ChatGPT developer UI spec (A01–A05)."""
 import json
+import selectors
 import subprocess
 import sys
 import threading
@@ -7,6 +8,8 @@ import time
 import uuid
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from pathlib import Path
+from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -99,7 +102,8 @@ def test_base_routes_do_not_initialize_chatgpt(tmp_path, make_server):
         assert not ui.chatgpt.accounts
         assert not state_dir.exists()
     proc = subprocess.run([sys.executable, "-c", "import sys; import ui.server; "
-                          "assert 'modelspell.chatgpt' not in sys.modules"], capture_output=True)
+                          "assert not {'jwt', 'oauthlib', 'keyring', 'secretstorage'} & sys.modules.keys()"],
+                          capture_output=True)
     assert proc.returncode == 0, proc.stderr.decode()
 
 
@@ -262,20 +266,134 @@ def test_discovery_reconsent_save_stream_and_returning_sign_in(chat_ui, chatgpt_
     assert len(account_status(ui)["profiles"]) == 1
 
 
-@pytest.mark.parametrize("storage,restored", [("secure", True), ("session", False)])
-def test_restart_loads_registration_without_saving_model(chatgpt_fake, fake_keyring, tmp_path, storage, restored):
+_UI_PROCESS = """
+import json, sys, threading
+sys.path.insert(0, sys.argv[1])
+from chatgpt_fake import FakeKeyring, install_keyring
+from modelspell import _plan
+from ui.server import UIServer
+_plan._resolve_url = lambda url: sys.argv[3] + url.split(".com", 1)[1]
+install_keyring(None, FakeKeyring(sys.argv[4]))
+with UIServer(chatgpt_dir=sys.argv[2], chatgpt_storage=sys.argv[5]) as server:
+    worker = threading.Thread(target=server.serve_forever, daemon=True)
+    worker.start()
+    print(json.dumps({"server_address": server.server_address, "token": server.token}), flush=True)
+    sys.stdin.read()
+    server.shutdown()
+    worker.join()
+"""
+
+
+@contextmanager
+def running_ui_process(path, fake, storage):
+    keyring = path.parent / "synthetic-vault.json"
+    proc = subprocess.Popen([sys.executable, "-c", _UI_PROCESS, str(Path(__file__).parent),
+                             str(path), fake.base, str(keyring), storage],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        with selectors.DefaultSelector() as ready:
+            ready.register(proc.stdout, selectors.EVENT_READ)
+            assert ready.select(8), "isolated UI did not start"
+            metadata = proc.stdout.readline()
+            assert metadata, "isolated UI exited at startup"
+        yield SimpleNamespace(**json.loads(metadata),
+                              chatgpt=SimpleNamespace(initial_storage=storage))
+    finally:
+        try:
+            proc.communicate(timeout=8)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        assert proc.returncode == 0, "isolated UI did not shut down cleanly"
+
+
+def sign_in_over_http(ui, fake, *, storage):
+    attempt_id = uuid.uuid4().hex
+    status, headers, _ = navigate(ui, attempt_id, storage=storage)
+    assert status == 303
+    attempt = SimpleNamespace(authorization_url=headers["Location"])
+    assert fake.browser(attempt)[0][0] == 200
+    return await_state(ui, attempt_id, "completed")["profile_id"]
+
+
+@pytest.mark.parametrize("storage,restored", [("file", True), ("secure", True), ("session", False)])
+def test_restart_restores_persistent_connection(chatgpt_fake, tmp_path, storage, restored):
     path = tmp_path / "state"
-    with running_ui(path, storage=storage) as ui:
-        profile = browser_sign_in(ui, chatgpt_fake)
-        save(ui, profile)
-    with running_ui(path, storage=storage) as ui:
+    with running_ui_process(path, chatgpt_fake, storage) as ui:
+        profile = sign_in_over_http(ui, chatgpt_fake, storage=storage)
+        save(ui, profile, model="other-model", storage=storage)
+    chatgpt_fake.requests.clear()
+    with running_ui_process(path, chatgpt_fake, "session") as ui:
         state = request(ui, "/api/state")
-        assert state["kind"] == "lmstudio" and state["model"] == ""
-        account = account_status(ui)["selected"]
+        assert state["chatgpt_initial_storage"] == "session"
+        assert not chatgpt_fake.requests
+        if restored:
+            assert (state["kind"], state["model"], state["profile_id"]) == (CHATGPT, "other-model", profile)
+            assert state["chatgpt_ready"] and state["chatgpt_saved_storage"] == storage
+            chatgpt_fake.responses.append((404, {"error": {"code": "model_not_found"}}))
+            stream = all_events(request(ui, "/api/complete", {"prompt": "Synthetic",
+                                "chatgpt_connection_id": state["chatgpt_connection_id"]}, raw=True))
+            assert stream[-1]["reason"] == "model_unavailable"
+            assert [r["path"] for r in chatgpt_fake.requests] == ["/v1/responses"]
+            assert not request(ui, "/api/state")["chatgpt_ready"]
+            assert not (path / "connection.json").exists()
+        else:
+            assert state["kind"] == "lmstudio" and state["model"] == ""
+        account = account_status(ui, storage=storage)["selected"]
         assert account["id"] == profile and account["plan_access_granted"] is restored
-        if not restored:
-            assert browser_sign_in(ui, chatgpt_fake, profile_id=profile) == profile
-        assert len(account_status(ui)["profiles"]) == 1
+        assert len(account_status(ui, storage=storage)["profiles"]) == 1
+
+
+@pytest.mark.parametrize("storage", ["file", "secure"])
+def test_draft_guidance_and_direct_authorization_enforcement(chat_ui, chatgpt_fake, fake_keyring, monkeypatch,
+                                                             storage):
+    profile = browser_sign_in(chat_ui, chatgpt_fake, storage=storage)
+    manager = chat_ui.chatgpt.account_manager(storage)
+    query = urlencode({"storage": storage, "profile_id": profile})
+    path = "/api/chatgpt/status?" + query
+    assert "save" not in request(chat_ui, path)["guidance"]["actions"]
+    assert "save" in request(chat_ui, path + "&model_selected=1")["guidance"]["actions"]
+    assert refuse(chat_ui, "/api/chatgpt/status?storage=file&model_selected=1", None)["reason"] == "invalid_request"
+    chatgpt_fake.requests.clear()
+
+    def unexpected_attempt(**kwargs):
+        pytest.fail("disallowed authorization reached start_sign_in")
+
+    monkeypatch.setattr(manager, "start_sign_in", unexpected_attempt)
+    for intent in ("sign_in", "consent"):
+        assert navigate(chat_ui, uuid.uuid4().hex, intent=intent, profile_id=profile, storage=storage)[0] == 409
+    if storage == "file":
+        # Leave an ambiguous record so the account requires cleanup before it can sign in again.
+        secret = manager._root / "credentials" / f"{profile}.json"
+        secret.chmod(0o644)
+        result = request(chat_ui, "/api/chatgpt/sign-out", {"profile_id": profile, "storage": storage})
+        assert not result["local_cleared"]
+        assert "retry_cleanup" in request(chat_ui, path)["guidance"]["actions"]
+        assert navigate(chat_ui, uuid.uuid4().hex, profile_id=profile, storage=storage)[0] == 409
+    assert not chatgpt_fake.requests
+
+
+def test_cross_manager_sign_out_before_save_publication(chatgpt_fake, tmp_path, monkeypatch):
+    from modelspell.chatgpt import ChatGPTAccounts, connection_info
+    from ui.server import CHATGPT_APP
+
+    state = tmp_path / "state"
+    with running_ui(state, storage="file") as ui:
+        profile = browser_sign_in(ui, chatgpt_fake, storage="file")
+        manager = ui.chatgpt.account_manager("file")
+        original = manager.save_connection
+
+        def sign_out_before_publication(handle, model):
+            binding = original(handle, model)
+            with ChatGPTAccounts(CHATGPT_APP, state_dir=state, storage="file") as other:
+                assert other.sign_out(other.resolve_profile(profile)).restart_safe
+            return binding
+
+        monkeypatch.setattr(manager, "save_connection", sign_out_before_publication)
+        config = {"kind": CHATGPT, "profile_id": profile, "model": "gpt-test", "storage": "file"}
+        assert refuse(ui, "/api/config", config)["reason"] == "signed_out"
+        assert request(ui, "/api/state")["chatgpt_connection_id"] is None
+        assert connection_info(CHATGPT_APP, state_dir=state).saved is None
 
 
 def test_refusals_and_quota_do_not_dispatch_elsewhere(chat_ui, chatgpt_fake, monkeypatch):
@@ -314,17 +432,17 @@ def test_refusals_and_quota_do_not_dispatch_elsewhere(chat_ui, chatgpt_fake, mon
 def test_racing_save_and_sign_out_cannot_restore_binding(chat_ui, chatgpt_fake, fake_keyring, monkeypatch):
     ui = chat_ui
     profile = browser_sign_in(ui, chatgpt_fake)
-    original = ui.chatgpt.selected_profile
+    manager = ui.chatgpt.account_manager("secure")
+    original = manager.save_connection
     validated, release = threading.Event(), threading.Event()
 
-    def delayed_save(storage, profile_id, *, require_plan=False):
-        result = original(storage, profile_id, require_plan=require_plan)
-        if require_plan:
-            validated.set()
-            assert release.wait(5)
+    def delayed_save(profile, model):
+        result = original(profile, model)
+        validated.set()
+        assert release.wait(5)
         return result
 
-    monkeypatch.setattr(ui.chatgpt, "selected_profile", delayed_save)
+    monkeypatch.setattr(manager, "save_connection", delayed_save)
     config = {"kind": CHATGPT, "profile_id": profile, "model": "gpt-test", "storage": "secure"}
     replies = []
     thread = threading.Thread(target=lambda: replies.append(status_of(lambda: request(ui, "/api/config", config))))
@@ -438,7 +556,7 @@ def test_unflagged_storage_chooser_and_in_process_recovery(tmp_path, monkeypatch
     directory = tmp_path / "unflagged"
     with running_ui(directory, storage=None) as ui:
         state = request(ui, "/api/state")
-        assert state["chatgpt_initial_storage"] is None and state["chatgpt_saved_storage"] is None
+        assert state["chatgpt_initial_storage"] == "file" and state["chatgpt_saved_storage"] is None
         assert refuse(ui, "/api/chatgpt/status", None)["reason"] == "storage_required"
         assert not directory.exists() and not probes
         failure = refuse(ui, "/api/chatgpt/status?storage=secure", None)
@@ -484,3 +602,23 @@ def test_draft_mode_isolated_from_saved_mode_and_pending_attempt(chat_ui, chatgp
     assert session_saved["chatgpt_initial_storage"] == "secure"
     assert session_saved["chatgpt_saved_storage"] == "session"
     assert refuse(ui, "/api/chatgpt/status?storage=secure&storage=session", None)["reason"] == "invalid_request"
+
+
+def test_same_account_ui_reauthorization_rebinds_saved_model(chatgpt_fake, tmp_path):
+    from pathlib import Path
+    import json
+
+    path = tmp_path / "state"
+    with running_ui(path, storage="file") as ui:
+        profile = browser_sign_in(ui, chatgpt_fake, storage="file")
+        old = save(ui, profile, model="saved-model", storage="file")
+        secret = Path(path / "modelspell-chatgpt" / "credentials" / f"{profile}.json")
+        value = json.loads(secret.read_text())
+        value["renewal_in_progress"] = True
+        secret.write_text(json.dumps(value))
+        assert not request(ui, "/api/state")["chatgpt_ready"]
+        assert browser_sign_in(ui, chatgpt_fake, profile_id=profile, storage="file") == profile
+        state = request(ui, "/api/state")
+        assert state["chatgpt_ready"] and state["model"] == "saved-model"
+        assert state["chatgpt_connection_id"] != old["chatgpt_connection_id"]
+        assert not any(r["path"].startswith("/v1/") for r in chatgpt_fake.requests)

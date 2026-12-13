@@ -28,3 +28,14 @@ monotonic seconds with the original key, leeway and access lifetime. A wall-cloc
 advice and validation uses current UTC. The interactive observations are
 `SignInAttempt.clock_offset_seconds` and `time_recheck`. The UI offers storage choice and recovery
 within the current process. An unusable rotating successor retains the uncertainty marker.
+
+
+## Persistent login and saved connections
+
+This section amends the secure-only storage, persistence and UI selection clauses of the original plan contract and frictionless authentication v3.1. It implements `modelSpell/chatgpt-persistence v2`. The existing OAuth, token validation, plan gating and cancellation rules apply to all modes.
+
+- The public API describes and recommends private file storage. Secure remains the constructor and CLI default. File and session need no keyring imports or Linux Secret Service probes. See the [storage disclosure](../README.md#chatgpt-plan-optional).
+- File-backed operations require a private local filesystem. Files use mode 0600 and directories use 0700. Renewal markers and generation checks apply under the same registration locks. Sign-out also removes that registration’s verified temporary credential files and syncs the directory before reporting local clearance.
+- The separate private preference records the selected storage, profile, generation and model. Restore locally resolves the exact registration. A verified return to the same account can preserve the selection across a new generation. Successful sign-out or a lost predecessor breaks continuity. A session Save clears an older preference.
+- `file_storage_unavailable` is a state and an error reason. Its optional diagnostics are `unsafe_path`, `unreadable_record`, `storage_unavailable` and `persistence_failed`. `connection_unavailable` and `connection_changed` are error reasons for the local selection. Clients use `account_guidance()` to render safe messages and actions.
+- Before downgrading, stop competing writers. Sign out each affected file registration with a version that supports it. Verify local clearance, restart safety and remote revocation separately, and clear its saved selection. If cleanup fails, keep the data private, revoke in ChatGPT usage settings and complete targeted cleanup with a corrected build. Older builds and uninstallation cannot clear these records. A backup may retain plaintext after local cleanup.
