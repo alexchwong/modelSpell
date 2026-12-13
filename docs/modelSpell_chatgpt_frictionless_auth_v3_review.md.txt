@@ -1,0 +1,199 @@
+# 🟨 Review · modelSpell frictionless ChatGPT authentication v3
+
+**ADP REVIEW SPEC · ADP 1.2.4 · 13 December 2026 · Spec at 6062c8b, baseline devel dab48a5, v1 review at 112e214**
+
+Reviewed in a fresh session, separate from the sessions that wrote v3 and the v1 review. Read-only and offline: no repository changes, commits, live provider use or web lookups. The repository was cloned for reading.
+
+## 🟨 Verdict
+
+The review is complete. **No blocking findings, 2 material, 4 optional. v3 is ready to implement after one small revision, and no owner decisions are outstanding.** Both material fixes sit in R4 step 3 and §6. Neither changes D1-A, D2-A, D3-A or IAT-A.
+
+v3 answers the v1 review well:
+
+- It clears the blocking finding by naming the two new public properties, the CLI keys and the example in the owner summary.
+- It closes the v1 review's most serious correctness gap. A 5–10 s skew rescued at sign-in would previously break at the next renewal, after the refresh token was spent. The same single recheck now applies when a refresh returns a premature ID token, and A08 requires a fake that actually returns one.
+- Two of its rebuttals are better than the review they answer:
+  - The approved login v1.1 spec does bind the time checks and their leeway (M2).
+  - Closing a secure manager after a double-failed sign-out does revive the session on reopen. That is a sound reason to keep both managers alive (M5).
+
+Two things remain:
+
+1. **R4 step 3 still ends recovery if the wall clock jumps during the pause.** The rule protects nothing: the second check reads the current time under the same rules, and every deadline it depends on is monotonic. Its only effect is to fail the case where the user's clock is corrected mid-pause. At renewal, that failure costs a browser sign-in.
+2. **Every timing test is simulated.** The tests patch three separate clocks, and none is required to show the recheck working in real time or in the installed wheel. The feature the spec exists for could pass all of A06 and A08 without ever recovering in production.
+
+## 🟦 1. Baseline and method
+
+- **Locations.** Repository `alexchwong/modelSpell`. The spec is `docs/modelSpell_chatgpt_frictionless_auth_v3.md.txt` at `6062c8b`, on branch `docs/chatgpt-login-verification-v1`, which forks at `353177b`. The baseline is devel `dab48a5`, still the devel tip when fetched. The v1 review is at `112e214`.
+- **Pinned inputs.** The SHA-256 values for v1 (`4e8ac7ce…`) and the review (`80b9bca7…`) match v3's table. The v2 file v3 pins is not in the repository history or the project (O1).
+- **Inspected:**
+  - all of `modelspell/chatgpt.py`;
+  - `modelspell/_plan.py`;
+  - the ChatGPT paths in `ui/server.py`, and the storage and restart messages in `ui/index.html`;
+  - the browser handoff in `examples/chatgpt_plan.py`;
+  - the refresh path in `tests/chatgpt_fake.py`;
+  - the renewal cases in `tests/test_chatgpt_auth.py`;
+  - `scripts/smoke_installed_chatgpt.py` and `scripts/check_chatgpt_browser.py`;
+  - `pyproject.toml` and `.github/workflows/tests.yml`;
+  - contract §§5.2–5.3, the design history, login verification v1.1 at `6ffc51f` and the diagnostics amendment;
+  - PyJWT 2.15.1 `api_jwt.py`.
+- **Ran.** The §7 six-suite command at `dab48a5` gave **255 passed in 29.5 s**. Environment: Python 3.13.18, PyJWT 2.15.1, oauthlib 4.0.1, keyring 25.7.0, jeepney 0.9.0, SecretStorage 3.5.0. This matches v3 §1.
+- **Arithmetic.** A05's worked examples are correct for the stated bounds:
+  - [110 − 100.5 − 1, 110 − 100 + 1] = [8.5, 11] gives +8;
+  - [−10.001, −9.499] gives −9.
+
+  PyJWT 2.15.1 rejects when `iat` or `nbf` is greater than now + leeway, so A06's +10 pass and +11 fail boundaries hold on an integral clock.
+- **Not run or checked:**
+  - the full suite, the wheel smoke, Chromium and the PyJWT 2.8.0 floor;
+  - the Cline, OpenClaw and jose sources, and OpenAI's pages (offline review; the descriptions match the v1 review's reading);
+  - `webbrowser.open` behaviour on WSL2;
+  - the owner's actual clock offset.
+
+## 🟨 2. Material
+
+### M1 · Recovery still aborts on a wall-clock jump, which at renewal forces a browser sign-in for no safety gain
+
+- **Evidence.**
+  - R4 step 3 says that a wall/monotonic discrepancy over one second "ends recovery safely, even after an apparent correction". After that, sign-in needs an explicit retry, and renewal follows the uncertainty rules. A08 tests forward and backward steps against this rule.
+  - The v1 review raised this under its M1. v3's disposition of M1 does not address it, and v3 extends the rule to renewal.
+  - Every deadline the recheck uses is monotonic:
+    - attempt expiry (`chatgpt.py:534–535`);
+    - the caller's wait deadline (`679`);
+    - the sign-in and dispatch lock deadlines (`1313`, `1429`).
+  - The second validation reads the current UTC under the same rules as the first:
+    - a forward step simply validates against the corrected clock;
+    - a backward step makes the token more premature, so it fails anyway.
+  - At renewal there is no advisory estimate to invalidate, because R5 limits it to interactive attempts. The rule's only effect there is to end recovery. The refresh token is already spent at that point (`chatgpt.py:1508–1513`), so the result is `renewal_uncertain` (`1579–1580`) and a new browser sign-in.
+- **Why it matters.**
+  - It adds code and A08 cases to the most timing-sensitive path.
+  - In every case it handles, the result is never better than ignoring the jump, and sometimes worse.
+  - A time-sync correction is also the event most likely to rescue an offset larger than the ~10 s band.
+  - The window is only 5 s, so the practical loss is small. The complexity is not.
+- **Smallest fix.**
+  - In R4 step 3, keep "invalidate the advisory estimate" and delete "ends recovery".
+  - Always run the single revalidation at the current UTC, under the existing expiry rule.
+  - In A08, expect a forward step to succeed. Expect a backward step to give the premature refusal at sign-in, or `renewal_uncertain` at renewal.
+- **Owner decision:** no. D3-A and IAT-A are unchanged, and the validation rules stay identical.
+
+### M2 · No required test shows the recheck working in real time or in the installed wheel
+
+- **Evidence.**
+  - The recheck depends on three separate clocks:
+    - PyJWT reads `datetime.now()` (`jwt/api_jwt.py:401` in 2.15.1);
+    - ModelSpell's explicit future-`iat` check reads `time.time()` (`chatgpt.py:1298`);
+    - the pause runs on `time.monotonic()`.
+  - §6 tells tests to "coordinate wall time, monotonic deadlines and PyJWT". A06 and the A08 renewal cases are written for an integral simulated clock. The O4 disposition calls a real elapsed delay "possible", not required.
+  - `scripts/smoke_installed_chatgpt.py` already drives sign-in through the fake with `id_overrides`. Neither §6 nor §7 asks it to exercise the recheck.
+- **Why it matters.** Two kinds of fixture would pass every listed case even if the shipped code never recovers:
+  - one that patches two of the three clocks;
+  - one that stubs out the pause.
+
+  This is a plausible gap, not an observed defect. It sits on the feature the spec exists to deliver.
+- **Smallest fix.** Add two unpatched cases:
+  - a sign-in whose ID token has `iat` 8 s ahead;
+  - a forced-due renewal whose rotating fake returns such a token.
+
+  Each must succeed after a real pause with one code or refresh POST. The sign-in case must also report `time_recheck == "rechecked"`.
+
+  Use +8 rather than +10. Real time then gives at least 2 s of margin on both sides of the boundary. Put the sign-in case in the installed smoke so that it runs against the wheel. The cost is about 10 s of CI.
+- **Owner decision:** no.
+
+## 🟪 3. Optional (defer by default)
+
+- **O1 · v2 is cited but not committed.** v3 §1 pins `modelSpell_chatgpt_frictionless_auth_v2.md.txt` by hash and says the owner chose from its options, but the file is not in the repository history or the project. §2 restates all four decisions, so implementation does not depend on v2. Either commit v2 beside v1, or replace the hash row with a note that §2 is the decision record.
+- **O2 · No concrete WSL2 clock fix.** Beyond the ~10 s band, R4 tells the user to check time synchronization and to compare Windows UTC with Linux UTC. That diagnoses the problem but does not say how to correct it on WSL2. A short note in `README.md` or `DEVEL.md` on a correction the user runs themselves would make the diagnosis actionable, for example restarting the WSL VM from Windows. Which correction works on the owner's build is not verified here.
+- **O3 · `examples/chatgpt_session.py` without a browser opener.** R5 does not say what the example does when `open_browser()` returns False. That may happen on WSL2 without a registered opener (not verified here). The CLI already has a private-terminal opt-in for showing the URL (`examples/chatgpt_plan.py:57–65`). Either reuse it, or state that the example needs a working opener and point to the CLI.
+- **O4 · Explicit mode on every profile-bound UI request (R3).**
+  - Under D2-A, profile IDs are unique and each manager lists only its own mode (`chatgpt.py:959–971`). A request that names a profile can therefore take its mode from whichever live manager listed it.
+  - Only status without a profile and a new sign-in need the mode from the page.
+  - This would drop the field, and its conflict cases, from listing, Save, consent and sign-out.
+
+  This is a preference.
+
+## 🟦 4. How v3 addresses the v1 review at 112e214
+
+| ID | v3 verdict | Assessment |
+|---|---|---|
+| B1 | Modify | **Resolved.** Summary item 4 names both properties, the CLI keys and the example. Keeping `time_recheck` rather than an error attribute is justified, because an error cannot report an in-progress or recovered check. |
+| M1 | Modify | **Mostly resolved.** Renewal now gets the same recheck. A08 needs a fake that returns an ID token: the ordinary fake drops it (`tests/chatgpt_fake.py:322`), and the bad-successor case at `tests/test_chatgpt_auth.py:1237–1266` is the right one to extend. Rejecting "≈10 s leeway" is fair, because leeway would also loosen the expiry check. The clock-jump point was not addressed; see M1 above. |
+| M2 | Modify | **Resolved, and v3 is right.** Login v1.1 R1 requires "time checks with the same leeway" (`docs/modelSpell_chatgpt_login_verification_v1.1.md.txt:110` at `6ffc51f`). The v1 review missed this. The owner chose IAT-A. |
+| M3 | Modify | **Resolved.** V03 separates a login on a corrected clock from a naturally due renewal on the same handle, and says which evidence does not count. |
+| M4 | Accept | **Resolved.** `server_time_ms` goes in the status JSON, with no parsing of local HTTP dates. |
+| M5 | Modify | **Validly rebutted.** The fence and incomplete-sign-out state live in memory (`chatgpt.py:794–795`). A new manager reads the unchanged metadata and the surviving record as `ready` (`1563–1593`). Closing the manager on a switch, as v1 proposed, would revive a failed sign-out. The owner chose D2-A. |
+| M6 | Accept | **Resolved.** There is one extra. At baseline, session paths already avoid keyring and D-Bus. |
+| M7 | Accept | **Resolved** in summary item 1. |
+| M8 | Modify | **Resolved.** The upstream section is reduced to applicability notes, and there is no new bind diagnostic. |
+| O1–O4 | Defer / Accept / Accept / Modify | Reasonable. The O4 disposition is where M2 above starts. |
+| §§4–5 | Modify | R6 is small and disclosed in summary item 5. |
+
+No undisclosed material additions, omissions or relaxations were found. The renewal recheck changes the diagnostics amendment's immediate `renewal_uncertain` rule, but summary item 3 and §1 state it and §7 updates the amendment.
+
+## 🟨 5. Focus areas
+
+### WSL2 login
+
+On stock WSL2, the v3 flow is:
+
+1. The unflagged launch shows the chooser.
+2. **Remember me** fails with the specific storage diagnosis.
+3. **Use this session** works in the same process.
+4. The status shows the browser-vs-Linux time difference before sign-in.
+5. The user gives consent in the Windows browser, the callback is received, and validation runs with one recheck.
+
+This removes both restarts the owner hit, and it fully resolves the storage half of the incident. The clock half is resolved only if the offset is within about 10 s or the user corrects the clock. v3 says so, and reports the direction and size of the offset before sign-in, which is the right priority. The warning also persists after a successful recheck, so the user knows to fix the clock before renewal.
+
+The callback path from the Windows browser to WSL2 already worked in the incident, and v3 does not change it. Persistence stays unavailable without a Secret Service, as the contract intends. Remaining gaps: O2 and O3.
+
+### Storage switching
+
+The D2-A design is sound. The library already isolates the modes:
+
+- the mode is written into the metadata (`chatgpt.py:1316`);
+- listing is filtered by mode (`968`);
+- a returning sign-in from the other mode is refused (`998–999`);
+- a handle from another manager is refused (`947–950`).
+
+R3 is therefore UI bookkeeping. It covers the right hazards:
+
+- one sign-in slot across modes;
+- a saved binding owned by its own manager;
+- late status and catalog results discarded;
+- the double-failure fence kept across a switch.
+
+A03 and A04 cover these. R3 is heavy, and O4 would trim it.
+
+### Token renewal
+
+The renewal recheck runs under the registration locks that `_credentials` already holds (`chatgpt.py:1429–1441`) and sends no extra provider request.
+
+- A crash during the pause leaves the existing marker, so the reopened manager reports `renewal_uncertain`. That is not a new hazard.
+- A session sign-out during the pause still revokes the successor through the existing handoff (`1163–1177`, `1464–1468`), as long as its deadline outlasts the pause. v3 says that a short sign-out may time out and must report honestly.
+- Status calls on the same profile can block up to 5 s longer, as disclosed in summary item 3.
+- Skews beyond the band still fail at renewal, but they would fail sign-in too.
+
+The one defect is M1.
+
+### Do the offline tests cover the main risks?
+
+Mostly yes. The coverage is thorough, arguably more than the change needs, with one hole.
+
+| Risk | Covered by | Gap |
+|---|---|---|
+| Session path imports keyring or probes D-Bus | A01, A02 | — |
+| Switching to session in-process fails or needs a restart | A02, A04 | — |
+| Wrong-account dispatch, stale result or lost sign-out fence after a switch | A03, A04 | — |
+| Recheck accepts a token that should fail | A07 | — |
+| Recheck commits after cancel, expiry, close or a generation change | A08 | — |
+| Premature ID token on renewal loses or replays the rotated token | A08 renewal cases, A11 | — |
+| Advisory clocks change the auth outcome or the request counts | A05 | — |
+| Recheck does not work with real elapsed time or in the installed wheel | — | **M2** |
+| Clock step during the pause | A08 | Tests the rule that M1 removes |
+| PyJWT floor behaviour | §7 floor run (manual) | Not in CI; acceptable |
+| Real ID-token claims, real refresh shape, real WSL2 offset, Windows browser to WSL2 | V01–V03 only | Inherently live |
+
+## Recommended next step
+
+`ADP REVISE SPEC: Verify claude/modelSpell_chatgpt_frictionless_auth_v3_review.md against devel dab48a5 and issue v3.1 of the frictionless auth spec. Apply M1 and M2; no owner decisions; leave optional items deferred unless trivial.`
+
+Use **Standard** intelligence, because both fixes are local edits to R4 step 3 and §6. After that, the owner approves v3.1 and `ADP IMPLEMENT SPEC` follows at Deep.
+
+The alternative is for the owner to approve v3 as written and explicitly defer M1 and M2. In that case the implementer would build and test the clock-jump abort that M1 recommends deleting.
