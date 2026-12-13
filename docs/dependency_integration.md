@@ -24,7 +24,11 @@ For built-in ChatGPT subscription sign-in, use `modelSpell[chatgpt] @ RELEASE_WH
 chatgpt = ["modelSpell[chatgpt] @ RELEASE_WHEEL_URL#sha256=SHA256"]
 ```
 
-Users then install `your-app[chatgpt]`. If your application uses Hatchling, enable direct references in its `pyproject.toml`:
+Users then install `your-app[chatgpt]`. To try a verified wheel in a separate wheel-only environment, use the same release URL and hash.
+
+```bash
+python -m pip install "modelSpell[chatgpt] @ ${RELEASE_WHEEL_URL}#sha256=${SHA256}"
+``` If your application uses Hatchling, enable direct references in its `pyproject.toml`:
 
 ```toml
 [tool.hatch.metadata]
@@ -54,7 +58,7 @@ print(complete(endpoint, model_id, "Reply with a short greeting.").text)
 
 ### Own the account manager and choose a registration
 
-Give each app a stable, user-visible name and an absolute, private configuration directory dedicated to that app. The CLI uses `modelSpell trial` and the UI uses `modelSpell developer UI`. A downstream app supplies its own name, such as `agentSpell`. For a new registration the manager sends that name as a hint. OpenAI controls how it appears on the consent screen. Keep the established name when reopening a directory because ModelSpell verifies the directory's app binding. On Linux, the default `secure` storage uses an available, unlocked Secret Service. Offer `session` only by explicit choice. Session credentials stay in memory and require sign-in after restart, even when registration metadata survives. Secure credentials can be reused after restart if the session is still usable. The recorded host evidence is in the [ChatGPT plan acceptance notes](../tests/fixtures/README.md#chatgpt-plan-042-11-dec-2026).
+Give each app a stable, user-visible name and an absolute, private configuration directory dedicated to that app. The CLI uses `modelSpell trial` and the UI uses `modelSpell developer UI`. A downstream app supplies its own name, such as `agentSpell`. For a new registration the manager sends that name as a hint. OpenAI controls how it appears on the consent screen. Keep the established name when reopening a directory because ModelSpell verifies the directory's app binding. On Linux, the default `secure` storage requires a D-Bus user session, an available Secret Service and an unlocked collection. Offer `session` only by explicit choice. It uses the same Python extra and needs no desktop keyring. Session credentials stay in memory and require sign-in after restart, even when registration metadata survives. Secure credentials can be reused after restart if the session is still usable. The recorded host evidence is in the [ChatGPT plan acceptance notes](../tests/fixtures/README.md#chatgpt-plan-042-11-dec-2026).
 
 ```python
 from pathlib import Path
@@ -62,8 +66,12 @@ from pathlib import Path
 from modelspell.chatgpt import ChatGPTAccounts
 
 state_dir = Path.home() / ".config" / "my-app"
-accounts = ChatGPTAccounts("My App", state_dir=state_dir, storage="secure")
-# Keep this manager for the application's lifetime. Use accounts.close() at shutdown.
+# Choose "secure" for Remember me or "session" for This session.
+storage = "session"
+accounts = ChatGPTAccounts("My App", state_dir=state_dir, storage=storage)
+profiles = {profile.id: profile for profile in accounts.list_profiles()}
+# Keep one manager per used mode for the application's lifetime.
+# Use accounts.close() at shutdown to clear session credentials.
 ```
 
 Obtain registrations from `accounts.list_profiles()`. An app may remember a profile's opaque `id` in private settings and match it to a fresh handle on restart. Ask the user to choose if several registrations are listed and there is no usable remembered selection. A handle belongs to the manager that issued it. For the local UI's lazy setup and selection, see `ChatGPTUI.account_manager()` and `ChatGPTUI.status()` in [the UI server](../ui/server.py).
@@ -90,6 +98,38 @@ The callback signals that the user returned. `wait()` completes the exchange and
 
 See `Handler._chatgpt_login()`, `ChatGPTUI.authorization()`, `ChatGPTUI.finish_sign_in()`, and `ChatGPTUI.cancel()` in [the UI server](../ui/server.py), and `openChatGPTAuthorization()` and `pollChatGPTSignIn()` in [the browser UI](../ui/index.html). For a command-line example using the public API, see [examples/chatgpt_plan.py](../examples/chatgpt_plan.py).
 
+Poll the public attempt from your UI while the worker waits. The optional fields are also readable
+after the attempt ends. Older wheels can omit them.
+
+```python
+def timing(attempt):
+    offset = getattr(attempt, "clock_offset_seconds", None)
+    stage = getattr(attempt, "time_recheck", "not_run")
+    return offset, stage
+
+# "waiting" means Checking token time. "rechecked" means the second verification began.
+# Only the completed wait and accounts.status(profile) establish success and grant.
+```
+
+An offset is the service's apparent UTC difference from Linux, in seconds. Positive means Linux
+appears behind. A missing estimate carries no advice. A value of ±3600 represents at least an hour.
+Compare Windows and Linux UTC and check synchronization if running on WSL2. If the service
+returns a slightly premature identity, the manager can recheck the same token and trusted key
+once after five seconds without another exchange. A clock step clears stale advice. The recheck
+uses current UTC, the usual leeway and the original access-token lifetime.
+
+Run the repository-only example with the pinned wheel installed and a private, absolute state path.
+The example needs a working system browser opener. If it fails, use the verification CLI's opt-in
+private-terminal handoff. [Session example](../examples/chatgpt_session.py) · [Verification CLI](../examples/chatgpt_plan.py)
+
+```bash
+trial_state="$(mktemp -d)"
+python examples/chatgpt_session.py "$trial_state" --new
+```
+
+For a return on the same registration, supply that registration's private profile ID in place of
+`--new`. The example makes no plan calls.
+
 ### Load models and send on explicit user action
 
 Check both sign-in state and the grant. Load the account's catalog and offer the listed IDs to the user. A listed model can still be refused for account, workspace, or service reasons. Use the same profile for discovery and inference. ChatGPT subscription calls use the fixed plan endpoint and the profile.
@@ -112,7 +152,7 @@ Call `send_chatgpt()` only after the user picks a model and chooses to send. Cre
 
 ### Handle errors and sign out
 
-Use `ChatGPTAuthError.reason` and `ChatGPTRequestError.reason` to select actionable messages. Optionally refine the auth message using an allowlisted `getattr(exc, "diagnostic", None)` value for the matching reason, such as `nonce_invalid` for `identity_invalid`. Fall back to the reason when the diagnostic is absent or unfamiliar. Keep raw claims, error text and authorization URLs out of reports. See `chatgpt_error` and `ChatGPTUIError.payload` in [the developer UI server](../ui/server.py) for the allowlist and safe serialization. Missing optional packages need `modelSpell[chatgpt]`. Missing secure storage needs an unlocked Secret Service or an explicit session-only relaunch. A missing grant needs consent; an expired or uncertain session needs reauthorization. For a quota or entitlement refusal, surface the issue and keep account and model changes explicit.
+Use `ChatGPTAuthError.reason` and `ChatGPTRequestError.reason` to select actionable messages. Optionally refine the auth message using an allowlisted `getattr(exc, "diagnostic", None)` value for the matching reason, such as `nonce_invalid` for `identity_invalid`. Fall back to the reason when the diagnostic is absent or unfamiliar. Keep raw claims, error text and authorization URLs out of reports. See `chatgpt_error` and `ChatGPTUIError.payload` in [the developer UI server](../ui/server.py) for the allowlist and safe serialization. Missing optional packages need `modelSpell[chatgpt]`. After a secure-storage failure, offer a retry or an explicit choice of a separate session manager in the same process. A missing grant needs consent; an expired or uncertain session needs reauthorization. For a quota or entitlement refusal, surface the issue and keep account and model changes explicit.
 
 On sign-out, disable that account's active connection and call `accounts.sign_out(profile)`. Inspect `local_cleared`, `restart_safe`, and `remote_confirmed` separately. Retry incomplete local cleanup and show when remote revocation is unconfirmed. Close the manager at application shutdown. The library handles credential storage and renewal, while the app owns account choice, request context, and user actions. See `Handler._chatgpt_sign_out()` and `ChatGPTUI.close()` in [the UI server](../ui/server.py).
 

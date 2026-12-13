@@ -64,7 +64,7 @@ AUTH_ORIGIN = ("https", "auth.openai.com")
 CHATGPT_ERRORS = {
     "secure_storage_unavailable": (
         "Secure storage is unavailable. Install modelSpell[chatgpt], start and unlock Linux Secret Service, "
-        "or restart with --chatgpt-storage session to keep credentials only in memory."
+        "or choose Use this session to keep credentials in memory."
     ),
     "dependencies_missing": "Install modelSpell[chatgpt] to enable ChatGPT sign-in.",
     "configuration": "Check the private ChatGPT state directory and the local platform setup.",
@@ -111,7 +111,8 @@ IDENTITY_DIAGNOSTICS = {
     "authorized_party_mismatch": "Report the authorized-party check to the maintainer.",
     "nonce_invalid": "Start a fresh sign-in on this registration.",
     "token_expired": "Compare UTC clocks before retrying.",
-    "token_not_yet_valid": "Compare UTC clocks before retrying.",
+    "token_not_yet_valid": "The token appears early relative to Linux. The cause is uncertain. "
+    "Check time synchronization and compare Windows and Linux UTC if using WSL2.",
     "token_invalid": "Report the validation failure to the maintainer.",
 }
 STORAGE_DIAGNOSTICS = {
@@ -184,11 +185,14 @@ def chatgpt_state_dir(path=None):
 class BrowserSignIn:
     id: str
     profile_id: str | None
+    storage: str
     attempt: SignInAttempt | None = dataclasses.field(default=None, repr=False)
     worker: threading.Thread | None = dataclasses.field(default=None, repr=False)
     cancel_requested: bool = False
     outcome: str | None = None
     error: ChatGPTUIError | None = None
+    clock_offset_seconds: int | None = None
+    time_recheck: str = "not_run"
 
     @property
     def active(self):
@@ -203,7 +207,12 @@ class BrowserSignIn:
                 state = "starting"
             else:
                 state = "pending" if self.attempt.state == "pending" else "finishing"
-        result = {"id": self.id, "profile_id": self.profile_id, "state": state}
+        if self.active and self.outcome is not None:
+            state = "finishing"
+        attempt = self.attempt
+        result = {"id": self.id, "profile_id": self.profile_id, "state": state, "storage": self.storage,
+                  "clock_offset_seconds": attempt.clock_offset_seconds if attempt else self.clock_offset_seconds,
+                  "time_recheck": attempt.time_recheck if attempt else self.time_recheck}
         if self.error:
             result.update(self.error.payload())
         return result
@@ -215,24 +224,24 @@ class ChatGPTUI:
     def __init__(self, lock, state_dir, storage):
         self.lock = lock
         self.state_dir = state_dir
-        self.storage = storage
-        self.accounts = None
-        self.initializing = threading.Lock()
+        self.initial_storage = storage
+        self.accounts = {}
+        self.initializing = {mode: threading.Lock() for mode in STORAGE_LABELS}
         self.closed = False
         self.sign_in: BrowserSignIn | None = None
-        self.used_attempt_ids: set[str] = set()
+        self.attempts: dict[str, BrowserSignIn] = {}
         self.signing_out: set[str] = set()
         self.revisions: dict[str, int] = {}
 
-    def account_manager(self):
+    def account_manager(self, storage):
         from modelspell.chatgpt import ChatGPTAccounts
 
-        with self.initializing:
+        with self.initializing[storage]:
             with self.lock:
                 if self.closed:
                     raise ChatGPTUIError("closed", "The developer UI is shutting down.", 409)
-                if self.accounts is not None:
-                    return self.accounts
+                if storage in self.accounts:
+                    return self.accounts[storage]
             try:
                 self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
                 info = self.state_dir.lstat()
@@ -240,12 +249,12 @@ class ChatGPTUI:
                         or (hasattr(os, "getuid") and info.st_uid != os.getuid())):
                     raise ChatGPTUIError("state_directory", "The ChatGPT state directory must be private, "
                                          "owned by you and not a symbolic link.")
-                accounts = ChatGPTAccounts("modelSpell developer UI", state_dir=self.state_dir, storage=self.storage)
+                accounts = ChatGPTAccounts("modelSpell developer UI", state_dir=self.state_dir, storage=storage)
             except OSError:
                 raise ChatGPTUIError("state_directory", "Cannot use the private ChatGPT state directory.") from None
             with self.lock:
                 if not self.closed:
-                    self.accounts = accounts
+                    self.accounts[storage] = accounts
                     return accounts
             accounts.close()
             raise ChatGPTUIError("closed", "The developer UI is shutting down.", 409)
@@ -257,13 +266,13 @@ class ChatGPTUI:
             raise ChatGPTUIError("account_changed", "The ChatGPT connection changed. Reload the account.", 409)
         return current
 
-    def selected_profile(self, profile_id, *, require_plan=False):
+    def selected_profile(self, storage, profile_id, *, require_plan=False):
         """Resolve a draft against the manager, then check the local grant if needed."""
         if not isinstance(profile_id, str) or not profile_id:
             raise ChatGPTUIError("unknown_profile")
         with self.lock:
             revision = self.check_revision(profile_id)
-        accounts = self.account_manager()
+        accounts = self.account_manager(storage)
         profile = next((profile for profile in accounts.list_profiles() if profile.id == profile_id), None)
         if profile is None:
             raise ChatGPTUIError("unknown_profile")
@@ -274,8 +283,8 @@ class ChatGPTUI:
                 raise ChatGPTUIError(reason if reason in CHATGPT_ERRORS else "chatgpt_error")
         return profile, revision
 
-    def status(self, profile_id):
-        accounts = self.account_manager()
+    def status(self, storage, profile_id):
+        accounts = self.account_manager(storage)
         profiles = accounts.list_profiles()
         selected = next((p for p in profiles if p.id == profile_id), None) if profile_id else None
         if profile_id and selected is None:
@@ -284,7 +293,9 @@ class ChatGPTUI:
             selected = profiles[0]
         status = accounts.status(selected) if selected else None
         with self.lock:
-            attempt = self.sign_in.snapshot() if self.sign_in else None
+            operation = self.sign_in
+            attempt = operation.snapshot() if operation and operation.storage == storage and operation.active else None
+            other_mode_busy = bool(operation and operation.active and operation.storage != storage)
             busy = bool(selected and selected.id in self.signing_out)
         return {
             "profiles": [{"id": profile.id, "label": profile.label} for profile in profiles],
@@ -294,17 +305,17 @@ class ChatGPTUI:
                 "credential_state": status.credential_state, "restart_safe": status.sign_out_restart_safe,
                 "signing_out": busy,
             },
-            "storage": self.storage, "attempt": attempt,
+            "storage": storage, "attempt": attempt, "other_mode_busy": other_mode_busy,
         }
 
     def attempt_status(self, attempt_id):
         with self.lock:
-            if self.sign_in and self.sign_in.id == attempt_id:
-                return {**self.sign_in.snapshot(), "storage": self.storage}
-            return {"id": attempt_id, "state": "busy" if self.sign_in and self.sign_in.active else "missing",
-                    "storage": self.storage}
+            operation = self.attempts.get(attempt_id)
+            if operation:
+                return operation.snapshot()
+            return {"id": attempt_id, "state": "busy" if self.sign_in and self.sign_in.active else "missing"}
 
-    def authorization(self, attempt_id, intent, profile_id):
+    def authorization(self, attempt_id, intent, profile_id=None, storage=None):
         """Claim the attempt before touching storage, or reopen a matching pending one."""
         with self.lock:
             if self.closed:
@@ -315,20 +326,20 @@ class ChatGPTUI:
                         or not current.attempt or current.attempt.state != "pending"):
                     raise ChatGPTUIError("sign_in_finished", status=409)
                 return current.attempt.authorization_url
-            if attempt_id in self.used_attempt_ids:
+            if attempt_id in self.attempts:
                 raise ChatGPTUIError("sign_in_finished", status=409)
             if current and current.active:
                 raise ChatGPTUIError("sign_in_busy", "A sign-in is already active.", 409)
             if profile_id:
                 self.check_revision(profile_id)
-            operation = BrowserSignIn(attempt_id, profile_id)
+            operation = BrowserSignIn(attempt_id, profile_id, storage)
             self.sign_in = operation
-            self.used_attempt_ids.add(attempt_id)
+            self.attempts[attempt_id] = operation
 
         try:
-            accounts = self.account_manager()
+            accounts = self.account_manager(storage)
             if profile_id:
-                profile, _ = self.selected_profile(profile_id)
+                profile, _ = self.selected_profile(storage, profile_id)
             else:
                 profile = None
                 if accounts.list_profiles():
@@ -339,10 +350,11 @@ class ChatGPTUI:
             with self.lock:
                 operation.attempt = attempt
                 if not self.closed and not operation.cancel_requested:
+                    location = attempt.authorization_url
                     worker = threading.Thread(target=self.finish_sign_in, args=(operation,), daemon=True)
                     worker.start()
                     operation.worker = worker
-                    return attempt.authorization_url
+                    return location
             attempt.cancel()
             raise ChatGPTUIError("sign_in_cancelled")
         except Exception as exc:
@@ -379,12 +391,14 @@ class ChatGPTUI:
             else:
                 operation.outcome = "failed"
                 operation.error = error
+            operation.clock_offset_seconds = attempt.clock_offset_seconds
+            operation.time_recheck = attempt.time_recheck
             operation.attempt = None
 
     def cancel(self, attempt_id):
         with self.lock:
-            operation = self.sign_in
-            if not operation or operation.id != attempt_id:
+            operation = self.attempts.get(attempt_id)
+            if not operation:
                 return {"id": attempt_id, "state": "missing"}
             attempt = None
             if operation.outcome is None:
@@ -399,10 +413,10 @@ class ChatGPTUI:
             if self.closed:
                 return
             self.closed = True
-            operation, accounts = self.sign_in, self.accounts
+            operation, managers = self.sign_in, tuple(self.accounts.values())
         if operation:
             self.cancel(operation.id)
-        if accounts:
+        for accounts in managers:
             accounts.close()
         if operation and operation.worker:
             operation.worker.join(timeout=1)
@@ -412,7 +426,7 @@ class UIServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, port: int = 0, battery_options: dict | None = None, *,
-                 chatgpt_dir=None, chatgpt_storage="secure"):
+                 chatgpt_dir=None, chatgpt_storage=None):
         directory = chatgpt_state_dir(chatgpt_dir)
         super().__init__(("127.0.0.1", port), Handler)
         self.token = secrets.token_urlsafe(24)
@@ -423,6 +437,7 @@ class UIServer(ThreadingHTTPServer):
         self.lock = threading.Lock()
         self.chatgpt = ChatGPTUI(self.lock, directory, chatgpt_storage)
         self.saved_chatgpt = None
+        self.saved_chatgpt_storage = None
         self.chatgpt_connection_id = None
         self.chatgpt_calls: dict[str, str] = {}
         self.handles: dict[str, CancelHandle] = {}   # running /api/complete requests, by request ID
@@ -463,6 +478,31 @@ def _jsonable(obj):
     return dataclasses.asdict(obj) if dataclasses.is_dataclass(obj) else obj
 
 
+def _storage_mode(value):
+    if not isinstance(value, str) or value not in STORAGE_LABELS:
+        raise ChatGPTUIError("storage_required", "Choose This session or Remember me. Reload an older page.")
+    return value
+
+
+def _profile_selection(value):
+    if not isinstance(value, str) or not re.fullmatch(r"prof_[0-9a-f]{32}", value):
+        raise ChatGPTUIError("unknown_profile")
+    return value
+
+
+def _attempt_selection(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", value):
+        raise ChatGPTUIError("attempt_id", "A sign-in attempt is required.")
+    return value
+
+
+def _unique_request_fields(pairs):
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ChatGPTUIError("invalid_request", "Request fields must occur once. Reload the page.")
+    return result
+
+
 class Handler(BaseHTTPRequestHandler):
     server: UIServer
 
@@ -485,7 +525,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def _body(self) -> dict:
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
-        body = json.loads(raw or b"{}")
+        path = urlparse(self.path).path
+        strict = path in ("/api/config", "/api/models", "/api/complete") or path.startswith("/api/chatgpt/")
+        body = json.loads(raw or b"{}", object_pairs_hook=_unique_request_fields if strict else None)
         if not isinstance(body, dict):
             raise ValueError("request body must be a JSON object")
         return body
@@ -499,15 +541,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/state":
             return self._send(200, self._state())
         if path == "/api/chatgpt/status":
-            query = parse_qs(urlparse(self.path).query)
+            query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
+            query.pop("t", None)
+            polling = "attempt_id" in query
+            mode = None
             try:
-                if "attempt_id" in query:
-                    data = self.server.chatgpt.attempt_status(query["attempt_id"][0])
-                else:
-                    data = self.server.chatgpt.status(query.get("profile_id", [None])[0])
-                return self._send(200, data)
+                allowed = {"attempt_id"} if polling else {"profile_id", "storage"}
+                if set(query) - allowed or any(len(values) != 1 for values in query.values()):
+                    raise ChatGPTUIError("invalid_request", "Conflicting account selection. Reload the page.")
+                if polling:
+                    return self._send(200, self.server.chatgpt.attempt_status(_attempt_selection(query["attempt_id"][0])))
+                mode = _storage_mode(query.get("storage", [None])[0])
+                profile = _profile_selection(query["profile_id"][0]) if "profile_id" in query else None
+                data = self.server.chatgpt.status(mode, profile)
+                return self._send(200, {**data, "server_time_ms": time.time_ns() // 1_000_000})
             except (ModelSpellError, OSError) as exc:
-                return self._chatgpt_error(exc)
+                return self._chatgpt_error(exc, mode=mode, account_status=not polling)
         self._send(404, {"error": "not found"})
 
     def do_POST(self):  # noqa: N802
@@ -531,9 +580,14 @@ class Handler(BaseHTTPRequestHandler):
         except (ModelSpellError, ValueError, TypeError) as exc:
             self._send(400, {"error": f"{type(exc).__name__}: {exc}"})
 
-    def _chatgpt_error(self, exc):
+    def _chatgpt_error(self, exc, *, mode=None, account_status=False):
         error = chatgpt_error(exc)
-        return self._send(error.status, {**error.payload(), "storage": self.server.chatgpt.storage})
+        payload = error.payload()
+        if mode is not None:
+            payload["storage"] = mode
+        if account_status:
+            payload["server_time_ms"] = time.time_ns() // 1_000_000
+        return self._send(error.status, payload)
 
     def _chatgpt_login(self):
         if self.headers.get("Sec-Fetch-Mode") != "navigate":
@@ -543,23 +597,32 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/x-www-form-urlencoded" or not 0 < size <= 2048:
                 raise ValueError()
             form = parse_qs(self.rfile.read(size).decode(), strict_parsing=True, keep_blank_values=True)
-            if set(form) != {"attempt_id", "intent", "profile_id"} or any(len(v) != 1 for v in form.values()):
+            if any(len(v) != 1 for v in form.values()):
                 raise ValueError()
-            attempt_id, intent, profile_id = (form[k][0] for k in ("attempt_id", "intent", "profile_id"))
-            if not re.fullmatch(r"[A-Za-z0-9_-]{16,80}", attempt_id) or intent not in ("sign_in", "consent", "open"):
+            intent = form.get("intent", [""])[0]
+            fields = {"intent", "attempt_id"}
+            if intent in ("sign_in", "consent"):
+                fields |= {"profile_id", "storage"}
+            if set(form) != fields or intent not in ("sign_in", "consent", "open"):
                 raise ValueError()
-        except (ValueError, UnicodeError):
-            return self._send(400, b"Invalid sign-in request. Return to the developer UI.", "text/plain")
+            attempt_id = _attempt_selection(form["attempt_id"][0])
+            mode = _storage_mode(form["storage"][0]) if "storage" in form else None
+            profile_id = form.get("profile_id", [""])[0]
+            profile_id = _profile_selection(profile_id) if profile_id else None
+        except (ValueError, UnicodeError, ChatGPTUIError):
+            return self._send(400, b"Invalid sign-in request. Return to the developer UI and reload.", "text/plain")
         try:
-            location = self.server.chatgpt.authorization(attempt_id, intent, profile_id or None)
+            location = self.server.chatgpt.authorization(attempt_id, intent, profile_id, mode)
             destination = urlparse(location)
-            if (destination.scheme, destination.netloc) != AUTH_ORIGIN or "\r" in location or "\n" in location:
+            if ((destination.scheme, destination.netloc) != AUTH_ORIGIN
+                    or destination.path != "/api/accounts/authorize" or destination.fragment
+                    or "\r" in location or "\n" in location):
                 self.server.chatgpt.cancel(attempt_id)
                 raise ChatGPTUIError("chatgpt_error")
         except ChatGPTUIError as exc:
             details = " · ".join(filter(None, (exc.reason, exc.diagnostic)))
-            mode = STORAGE_LABELS[self.server.chatgpt.storage]
-            return self._send(exc.status, f"{mode}\n{exc} ({details}) Return to the developer UI.".encode(), "text/plain")
+            label = STORAGE_LABELS.get(mode, "ChatGPT authorization")
+            return self._send(exc.status, f"{label}\n{exc} ({details}) Return to the developer UI.".encode(), "text/plain")
         self.send_response(303)
         self.send_header("Location", location)
         self.send_header("Referrer-Policy", "no-referrer")
@@ -568,16 +631,18 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def _chatgpt_cancel(self, body):
-        attempt_id = body.get("attempt_id")
-        if not isinstance(attempt_id, str) or not attempt_id:
-            raise ChatGPTUIError("attempt_id", "A sign-in attempt is required.")
-        self._send(200, self.server.chatgpt.cancel(attempt_id))
+        if set(body) != {"attempt_id"}:
+            raise ChatGPTUIError("invalid_request", "A sign-in attempt is required.")
+        self._send(200, self.server.chatgpt.cancel(_attempt_selection(body["attempt_id"])))
 
     def _chatgpt_sign_out(self, body):
         s = self.server
         auth = s.chatgpt
         try:
-            profile, revision = auth.selected_profile(body.get("profile_id"))
+            if set(body) - {"storage", "profile_id"}:
+                raise ChatGPTUIError("invalid_request", "Conflicting account selection. Reload the page.")
+            storage = _storage_mode(body.get("storage"))
+            profile, revision = auth.selected_profile(storage, _profile_selection(body.get("profile_id")))
             with s.lock:
                 auth.check_revision(profile.id, revision)
                 attempt = auth.sign_in
@@ -587,6 +652,7 @@ class Handler(BaseHTTPRequestHandler):
                 auth.revisions[profile.id] = revision + 1
                 if s.saved_chatgpt and s.saved_chatgpt.id == profile.id:
                     s.saved_chatgpt = None
+                    s.saved_chatgpt_storage = None
                     s.chatgpt_connection_id = None
                     s.settings = {**s.settings, "model": ""}
                 handles = [s.handles[request_id] for request_id, profile_id in s.chatgpt_calls.items()
@@ -594,7 +660,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 for handle in handles:
                     handle.cancel()
-                result = auth.account_manager().sign_out(profile)
+                result = auth.account_manager(storage).sign_out(profile)
             finally:
                 with s.lock:
                     auth.signing_out.discard(profile.id)
@@ -607,6 +673,7 @@ class Handler(BaseHTTPRequestHandler):
         s = self.server
         with s.lock:
             settings, profile = s.settings, s.saved_chatgpt
+            storage = s.saved_chatgpt_storage
             connection_id = s.chatgpt_connection_id
             kind = settings["kind"]
             key_set = False
@@ -620,7 +687,7 @@ class Handler(BaseHTTPRequestHandler):
         chatgpt_ready = False
         if profile and kind == CHATGPT:
             try:
-                chatgpt_ready = s.chatgpt.account_manager().status(profile).plan_access_granted
+                chatgpt_ready = s.chatgpt.account_manager(storage).status(profile).plan_access_granted
             except (ModelSpellError, OSError):
                 pass
             with s.lock:
@@ -636,7 +703,8 @@ class Handler(BaseHTTPRequestHandler):
         return {**settings, "key_set": key_set, "supported": supported, "version": modelspell.__version__,
                 "profile_id": profile.id if profile and kind == CHATGPT else None,
                 "chatgpt_ready": chatgpt_ready, "chatgpt_connection_id": connection_id,
-                "chatgpt_storage": s.chatgpt.storage, "chatgpt_dir_overridden": s.chatgpt_dir_overridden,
+                "chatgpt_initial_storage": s.chatgpt.initial_storage, "chatgpt_saved_storage": storage,
+                "chatgpt_dir_overridden": s.chatgpt_dir_overridden,
                 "presets": {name: owner_checks.preset_info(name) for name in owner_checks.PRESETS},
                 "default_preset": owner_checks.DEFAULT_PRESET, "checks_running": running,
                 "checks_stuck": bool(running and b is not None and b.ended)}
@@ -666,6 +734,7 @@ class Handler(BaseHTTPRequestHandler):
                     s.keys.pop((e.kind, e.base_url), None)
             s.settings = new
             s.saved_chatgpt = None
+            s.saved_chatgpt_storage = None
             s.chatgpt_connection_id = None
         self._send(200, self._state())
 
@@ -676,10 +745,13 @@ class Handler(BaseHTTPRequestHandler):
             model = body.get("model")
             if not isinstance(model, str) or not model.strip():
                 raise ChatGPTUIError("model_required", "Choose a ChatGPT model before saving.")
-            profile, revision = s.chatgpt.selected_profile(body.get("profile_id"), require_plan=True)
+            storage = _storage_mode(body.get("storage"))
+            profile, revision = s.chatgpt.selected_profile(
+                storage, _profile_selection(body.get("profile_id")), require_plan=True)
             with s.lock:
                 s.chatgpt.check_revision(profile.id, revision)
                 s.saved_chatgpt = profile
+                s.saved_chatgpt_storage = storage
                 s.chatgpt_connection_id = secrets.token_urlsafe(18)
                 s.settings = {**DEFAULT_SETTINGS, "kind": CHATGPT, "model": model.strip()}
         except (ModelSpellError, OSError) as exc:
@@ -694,7 +766,9 @@ class Handler(BaseHTTPRequestHandler):
         if kind == CHATGPT:
             try:
                 s.reject_chatgpt_overrides(body)
-                profile, revision = s.chatgpt.selected_profile(body.get("profile_id"), require_plan=True)
+                storage = _storage_mode(body.get("storage"))
+                profile, revision = s.chatgpt.selected_profile(
+                    storage, _profile_selection(body.get("profile_id")), require_plan=True)
                 with s.lock:
                     s.chatgpt.check_revision(profile.id, revision)
                 models = modelspell.list_models(Endpoint(kind=CHATGPT, profile=profile))
@@ -727,11 +801,14 @@ class Handler(BaseHTTPRequestHandler):
         handle, request_id = CancelHandle(), secrets.token_urlsafe(9)
         with srv.lock:
             saved = srv.settings
-            profile = srv.saved_chatgpt
-            if body.get("chatgpt_connection_id") != srv.chatgpt_connection_id:
+            profile, storage = srv.saved_chatgpt, srv.saved_chatgpt_storage
+            connection_id = srv.chatgpt_connection_id
+            if body.get("chatgpt_connection_id") != connection_id:
                 raise ChatGPTUIError("account_changed", "The ChatGPT connection changed. Reload the account.", 409)
             if saved["kind"] == CHATGPT:
                 srv.reject_chatgpt_overrides(body)
+                if {"kind", "storage", "profile_id", "endpoint", "model"} & body.keys():
+                    raise ChatGPTUIError("endpoint_override", "Send uses the saved ChatGPT account and model.")
                 if not profile or not saved["model"]:
                     raise ChatGPTUIError("model_required", "Choose and save a ChatGPT account and model first.")
                 srv.chatgpt.check_revision(profile.id)
@@ -743,12 +820,13 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if endpoint.kind == CHATGPT:
                 try:
-                    status = srv.chatgpt.account_manager().status(profile)
+                    status = srv.chatgpt.account_manager(storage).status(profile)
                     if not status.plan_access_granted:
                         reason = status.credential_state if not status.signed_in else "plan_permission_missing"
                         raise ChatGPTUIError(reason if reason in CHATGPT_ERRORS else "chatgpt_error")
-                    if handle.cancelled:
-                        raise ChatGPTUIError("account_changed", "The ChatGPT connection changed. Reload the account.", 409)
+                    with srv.lock:
+                        if handle.cancelled or connection_id != srv.chatgpt_connection_id:
+                            raise ChatGPTUIError("account_changed", "The ChatGPT connection changed. Reload the account.", 409)
                 except (ModelSpellError, OSError) as exc:
                     return self._chatgpt_error(exc)
             self._stream_complete(endpoint, saved["model"], messages, kwargs, handle, request_id,
@@ -875,8 +953,8 @@ def main(argv=None) -> None:
     parser.add_argument("--port", type=int, default=0, help="port to bind (default: any free port)")
     parser.add_argument("--no-browser", action="store_true", help="do not open a browser")
     parser.add_argument("--chatgpt-state-dir", metavar="PATH", help="absolute path to private ChatGPT state")
-    parser.add_argument("--chatgpt-storage", choices=("secure", "session"), default="secure",
-                        help="ChatGPT credential storage (default: secure)")
+    parser.add_argument("--chatgpt-storage", choices=("secure", "session"),
+                        help="initial ChatGPT credential storage choice")
     args = parser.parse_args(argv)
     try:
         directory = chatgpt_state_dir(args.chatgpt_state_dir)
@@ -884,7 +962,8 @@ def main(argv=None) -> None:
         parser.error(str(exc))
     server = UIServer(args.port, chatgpt_dir=directory if args.chatgpt_state_dir else None,
                       chatgpt_storage=args.chatgpt_storage)
-    print(f"[modelSpell ui] ChatGPT storage · {STORAGE_LABELS[args.chatgpt_storage]}", flush=True)
+    initial = STORAGE_LABELS.get(args.chatgpt_storage, "Choose This session or Remember me in Model settings")
+    print(f"[modelSpell ui] ChatGPT storage · {initial}", flush=True)
     print(f"[modelSpell ui] {server.url}")
     print("[modelSpell ui] this machine only; the address carries a one-time session token. Ctrl-C to stop.")
     if not args.no_browser:

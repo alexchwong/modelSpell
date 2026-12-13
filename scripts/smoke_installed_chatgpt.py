@@ -4,25 +4,105 @@ Runs in a clean virtual environment holding the built wheel and its resolved ext
 synthetic sign-in, model discovery, a plain request, a two-turn tool exchange and sign-out against
 tests/chatgpt_fake.py (loaded by path; everything is synthetic) and prints package provenance.
 """
+import builtins
 import importlib.metadata
 import importlib.util
+import io
 import json
 import os
+import runpy
+import subprocess
 import sys
 import tempfile
+import time
+import webbrowser
+from contextlib import redirect_stdout
 from pathlib import Path
 
-for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"):
+for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "OPENAI_API_KEY", "OPENROUTER_API_KEY"):
     os.environ.pop(name, None)
     os.environ.pop(name.lower(), None)
 
 import modelspell  # noqa: E402
 import modelspell.chatgpt as chatgpt  # noqa: E402
 
-spec = importlib.util.spec_from_file_location(
-    "chatgpt_fake", Path(__file__).resolve().parent.parent / "tests" / "chatgpt_fake.py")
+ROOT = Path(__file__).resolve().parents[1]
+assert Path(modelspell.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+spec = importlib.util.spec_from_file_location("chatgpt_fake", ROOT / "tests" / "chatgpt_fake.py")
 fakes = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fakes)
+
+def smoke_session():
+    original_import = builtins.__import__
+
+    def blocked(name, *args, **kwargs):
+        if name.split(".")[0] in ("keyring", "secretstorage", "jeepney"):
+            raise AssertionError("session imported a storage client")
+        return original_import(name, *args, **kwargs)
+
+    def forbidden_service():
+        raise AssertionError("session probed Linux Secret Service")
+
+    builtins.__import__ = blocked
+    chatgpt._open_secret_service = forbidden_service
+    app = "Installed session smoke"
+    fake = fakes.FakeOpenAI()
+    fake.install()
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            state = Path(scratch) / "state"
+            with chatgpt.ChatGPTAccounts(app, state_dir=state, storage="session") as accounts:
+                profile = fakes.sign_in(fake, accounts)
+                endpoint = modelspell.Endpoint(kind="chatgpt_plan", profile=profile)
+                assert modelspell.list_models(endpoint)[0].id == "gpt-test"
+                record = accounts._store.get(profile.id)
+                accounts._store.put(profile.id, dict(record, expires_at=time.time() - 10))
+                assert modelspell.list_models(endpoint)[0].id == "gpt-test"
+                assert fake.refresh_count == 1
+                assert accounts.sign_out(profile).local_cleared
+                profile = fakes.sign_in(fake, accounts, profile=profile)
+                assert accounts.status(profile).credential_state == "ready"
+            with chatgpt.ChatGPTAccounts(app, state_dir=state, storage="session") as accounts:
+                (returning,) = accounts.list_profiles()
+                assert returning.id == profile.id
+                assert accounts.status(returning).credential_state == "signed_out"
+            secrets = {*fake.access, *fake.refresh, *fake.revoked}
+            files = [file.read_bytes() for file in state.rglob("*") if file.is_file()]
+            assert not any(token.encode() in content for token in secrets for content in files)
+
+            def open_synthetic(url):
+                from types import SimpleNamespace
+                return fake.browser(SimpleNamespace(authorization_url=url))[0][0] == 200
+
+            webbrowser.open = open_synthetic
+            args = sys.argv
+            before = len(fake.requests)
+            for example, options in [
+                ("chatgpt_session.py", [str(Path(scratch) / "example"), "--new"]),
+                ("chatgpt_plan.py", ["--state-dir", str(Path(scratch) / "trial"), "--auth-only", "--storage", "session"]),
+            ]:
+                script = ROOT / "examples" / example
+                sys.argv = [str(script), *options]
+                output = io.StringIO()
+                with redirect_stdout(output):
+                    try:
+                        runpy.run_path(str(script), run_name="__main__")
+                    except SystemExit as exc:
+                        assert exc.code == 0
+                assert "https://" not in output.getvalue() and "person@example.test" not in output.getvalue()
+                if example == "chatgpt_plan.py":
+                    summary = json.loads(output.getvalue().splitlines()[-1])
+                    assert summary["outcome"] == "passed" and summary["time_recheck"] == "not_run"
+            sys.argv = args
+            assert not any(request["path"].startswith("/v1/") for request in fake.requests[before:])
+    finally:
+        fake.close()
+
+
+if sys.argv[1:] == ["--session-only"]:
+    smoke_session()
+    print("installed session smoke ok with storage imports and service probes forbidden")
+    raise SystemExit(0)
 
 fake = fakes.FakeOpenAI()
 fake.install()
@@ -45,6 +125,21 @@ try:
         assert profile.id == provisional.id
         status = accounts.status(profile)
         assert status.signed_in and status.plan_access_granted and status.credential_state == "ready", status
+        before = len(fake.requests)
+        fake.id_time_offsets = {"iat": 8}
+        attempt = accounts.start_sign_in(profile=profile)
+        assert fake.browser(attempt)[0][0] == 200
+        profile = attempt.wait()
+        assert time.monotonic() - fake.id_issued_at >= 5
+        assert attempt.time_recheck == "rechecked"
+        ready = accounts.status(profile)
+        assert ready.signed_in and ready.plan_access_granted and ready.credential_state == "ready"
+        requests = fake.requests[before:]
+        assert [request["path"] for request in requests] == [
+            "/api/accounts/oauth/token", "/.well-known/jwks.json"]
+        assert requests[0]["form"]["grant_type"] == "authorization_code"
+        print("A06 installed sign-in recovered after a real five-second recheck")
+        fake.id_time_offsets = {}
         endpoint = modelspell.Endpoint(kind="chatgpt_plan", profile=profile)
         assert [m.id for m in modelspell.list_models(endpoint)] == ["gpt-test"]
         assert modelspell.complete(endpoint, "gpt-test", "ping").text == "Hello."
@@ -62,6 +157,8 @@ try:
         assert accounts.status(profile).credential_state == "signed_out"
 finally:
     fake.close()
+
+subprocess.run([sys.executable, "-I", __file__, "--session-only"], check=True)
 
 versions = {}
 for dist in ("modelSpell", "oauthlib", "PyJWT", "cryptography", "keyring", "SecretStorage", "jeepney"):

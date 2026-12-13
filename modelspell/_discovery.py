@@ -6,6 +6,7 @@ import urllib.parse
 from typing import Any
 
 from . import _http, _plan
+from ._cancel import CancelHandle
 from ._timing import _check_timeout
 from ._types import Endpoint, ModelInfo, Pricing, ProviderInfo
 from .errors import AuthError, ConfigError, ResponseFormatError, UnsupportedOperation
@@ -58,9 +59,15 @@ _PLAN_SLUG = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:[/:][A-Za-z0-9][A-Za-z0-9
 def _plan_models(endpoint: Endpoint, timeout: float) -> list[ModelInfo]:
     """0.4.2 §6.1: the selected account's catalog, in service order. Requires plan permission."""
     _check_timeout(timeout)
-    token = _plan.credentials(endpoint.profile, None)
-    call = _http.Call(url=_plan._resolve_url(_plan.MODELS_URL), key=token, timeout=timeout, route="chatgpt_plan")
-    doc = _http.get_json(call, None)
+    profile = endpoint.profile
+    cancel = CancelHandle()
+    _plan.register_inflight(profile, cancel)
+    try:
+        token = _plan.credentials(profile, cancel)
+        call = _http.Call(url=_plan._resolve_url(_plan.MODELS_URL), key=token, timeout=timeout, route="chatgpt_plan")
+        doc = _http.watched_get_json(call, None, cancel)
+    finally:
+        _plan.unregister_inflight(profile, cancel)
     rows = doc.get("models") if isinstance(doc, dict) else None
     if not isinstance(rows, list):
         raise call.error(ResponseFormatError, "unexpected ChatGPT model catalog: expected a models list", status=200)

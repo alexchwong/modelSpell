@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
 import re
 import shutil
 import subprocess
@@ -101,7 +102,7 @@ def verify_wheel(wheel: Path, src: Path, version: str) -> None:
 
 def smoke(wheel: Path, src: Path, scratch: Path) -> None:
     env_dir = scratch / "venv"
-    venv.EnvBuilder(with_pip=True).create(env_dir)
+    venv.EnvBuilder(with_pip=True, symlinks=os.name == "posix").create(env_dir)
     py = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     subprocess.run([py, "-m", "pip", "install", "-q", "--no-index", str(wheel)], check=True)
     out = subprocess.run([py, "-I", str(src / "scripts" / "smoke_installed.py")], cwd=scratch,
@@ -113,7 +114,7 @@ def smoke(wheel: Path, src: Path, scratch: Path) -> None:
 def smoke_extra(wheel: Path, src: Path, scratch: Path) -> None:
     """Install the same wheel with its `chatgpt` extra into another clean venv and run the extra's smoke."""
     env_dir = scratch / "venv-chatgpt"
-    venv.EnvBuilder(with_pip=True).create(env_dir)
+    venv.EnvBuilder(with_pip=True, symlinks=os.name == "posix").create(env_dir)
     py = env_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
     subprocess.run([py, "-m", "pip", "install", "-q", f"{wheel}[chatgpt]"], check=True)
     out = subprocess.run([py, "-I", str(src / "scripts" / "smoke_installed_chatgpt.py")], cwd=scratch,

@@ -6,6 +6,7 @@ import asyncio
 import os
 import sys
 import threading
+import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -16,7 +17,7 @@ from playwright.async_api import async_playwright, expect
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
-from chatgpt_fake import FakeKeyring, FakeOpenAI, install_keyring, sign_in
+from chatgpt_fake import FakeKeyring, FakeOpenAI, install_keyring, sign_in, sse, text_events
 from ui.server import UIServer
 
 
@@ -24,7 +25,8 @@ async def check(browser, scenario):
     with TemporaryDirectory() as state:
         fake = FakeOpenAI()
         fake.install()
-        server = UIServer(chatgpt_dir=state, chatgpt_storage="session")
+        install_keyring(None, FakeKeyring())
+        server = UIServer(chatgpt_dir=state)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         context = None
@@ -94,15 +96,22 @@ async def check(browser, scenario):
             page = await context.new_page()
             page.set_default_timeout(6000)
             await page.goto(server.url)
-            await page.locator("#open-settings").click()
-            await page.locator("#kind").select_option("chatgpt_plan")
-            await expect(page.locator("#chatgpt-storage")).to_contain_text("Session")
+            async def open_session():
+                await page.locator("#open-settings").click()
+                await page.locator("#kind").select_option("chatgpt_plan")
+                session = page.get_by_role("button", name="This session", exact=True)
+                if await session.is_enabled():
+                    await session.click()
+
+            await open_session()
+            assert not fake.requests, "storage selection started provider work"
+            assert set(server.chatgpt.accounts) <= {"session"}, "storage selection initialized the other mode"
             sign_in = page.locator("#chatgpt-sign-in")
             status = page.locator("#chatgpt-status")
 
-            async def authorize():
+            async def authorize(*, deliver=True, button=None):
                 async with context.expect_page(timeout=6000) as popup_event:
-                    await sign_in.click()
+                    await (button or sign_in).click()
                 popup = await popup_event.value
                 try:
                     await popup.get_by_text("Synthetic consent", exact=True).wait_for(timeout=8000)
@@ -112,8 +121,11 @@ async def check(browser, scenario):
                         f"matched {len(navigations)} · errors {len(failure)}") from None
                 assert await popup.evaluate("window.opener === null"), "popup opener"
                 attempt = navigations[-1]
-                (code, _), query = await asyncio.to_thread(fake.browser, attempt)
-                assert code == 200, "callback rejected"
+                if deliver:
+                    (code, _), query = await asyncio.to_thread(fake.browser, attempt)
+                    assert code == 200, "callback rejected"
+                else:
+                    query = None
                 await popup.close()
                 return query
 
@@ -134,8 +146,9 @@ async def check(browser, scenario):
             if scenario == "stale reload":
                 await asyncio.wait_for(held.wait(), timeout=6)
                 await expect(sign_in).to_be_disabled()
-                await page.locator("#kind").select_option("openai_compat")
-                await page.locator("#kind").select_option("chatgpt_plan")
+                await expect(page.locator("#kind")).to_be_disabled()
+                await page.keyboard.press("Escape")
+                await open_session()
                 await expect(sign_in).to_have_text("Sign in again")
                 await expect(status).not_to_contain_text("nonce_invalid")
                 release.set()
@@ -145,14 +158,98 @@ async def check(browser, scenario):
                 assert (await page.evaluate("state.kind")) == "lmstudio", "saved connection changed"
             await expect(sign_in).to_have_text("Sign in again")
             fake.id_overrides = {}
+            timed = scenario == "retry"
+            if timed:
+                fake.id_time_offsets = {"iat": 8}
+                fake.token_server_time = time.time() + 20
             second = await authorize()
-            await expect(page.locator("#chatgpt-model")).to_have_value("gpt-test", timeout=6000)
+            if timed:
+                await expect(status).to_contain_text("Checking token time")
+                await expect(page.locator("#chatgpt-secure")).to_be_disabled()
+                await expect(page.locator("#chatgpt-clock")).to_contain_text("behind the sign-in service")
+                await expect(status).to_contain_text("Token time rechecked", timeout=10000)
+            await expect(page.locator("#chatgpt-model")).to_have_value("gpt-test", timeout=10000)
             exchanges = [r["form"] for r in fake.requests if r["path"] == "/api/accounts/oauth/token"]
             assert len(navigations) == len(exchanges) == 2, "duplicate authorization"
             assert exchanges[0]["client_id"] == exchanges[1]["client_id"], "registration changed"
             assert all(first[key] != second[key] for key in ("state", "nonce", "code_challenge")), "stale transaction"
             assert exchanges[0]["code"] != exchanges[1]["code"], "code replay"
             assert [r["path"] for r in fake.requests if r["path"].startswith("/v1/")] == ["/v1/models"], "plan budget"
+            if timed:
+                assert await page.evaluate("browserClockOffset(110000, [100000, 0], [100500, 500])") == -9
+                assert await page.evaluate("browserClockOffset(90000, [100000, 0], [100500, 500])") == 9
+                assert await page.evaluate("browserClockOffset(95000, [100000, 0], [100500, 500])") == 4
+                assert await page.evaluate("browserClockOffset(9000000, [100000, 0], [100500, 500])") == -3600
+                for expression in (
+                    'browserClockOffset("90000", [100000, 0], [100500, 500])',
+                    "browserClockOffset(90000, [100000, 0], [103000, 3000])",
+                    "browserClockOffset(90000, [100000, 0], [103000, 500])",
+                    "browserClockOffset(90000, [100000, undefined], [100500, undefined])",
+                ):
+                    assert await page.evaluate(expression) is None
+
+                await page.locator("#save").click()
+                await expect(page.locator("#send")).to_be_enabled()
+                await page.locator("#open-settings").click()
+                await expect(page.locator("#chatgpt-model")).to_have_value("gpt-test")
+                fake.catalog["models"] = [{"slug": "gpt-alternative", "display_name": "Alternative", "visibility": "list"}]
+                await page.locator("#load-models").click()
+                await expect(page.locator("#settings-msg")).to_contain_text("previous model is no longer listed")
+                await expect(page.locator("#save")).to_be_disabled()
+
+                held_catalog = asyncio.Event()
+                release_catalog = asyncio.Event()
+                delivered_catalog = asyncio.Event()
+
+                async def delay_catalog(route):
+                    response = await route.fetch(max_redirects=0, timeout=5000)
+                    held_catalog.set()
+                    await asyncio.wait_for(release_catalog.wait(), 5)
+                    await route.fulfill(response=response)
+                    delivered_catalog.set()
+
+                models_url = f"http://{ui_origin}/api/models"
+                await context.route(models_url, delay_catalog, times=1)
+                await page.locator("#load-models").click()
+                await asyncio.wait_for(held_catalog.wait(), 6)
+                await page.locator("#chatgpt-secure").click()
+                await expect(page.locator("#chatgpt-storage")).to_contain_text("Saved connection uses This session")
+                release_catalog.set()
+                await asyncio.wait_for(delivered_catalog.wait(), 6)
+                await expect(page.locator("#chatgpt-model")).to_have_value("")
+                await authorize(deliver=False)
+                await expect(status).to_contain_text("Complete sign-in in your browser")
+                await page.locator("#chatgpt-cancel").click()
+                await expect(status).to_contain_text("sign_in_cancelled")
+                await page.keyboard.press("Escape")
+                assert await page.evaluate("state.model") == "gpt-test"
+
+                await page.locator("#prompt").fill("Synthetic browser smoke")
+                await page.locator("#send").click()
+                await expect(page.locator("#status")).to_contain_text("finish=stop")
+                stop_release = threading.Event()
+
+                def stream(handler):
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", "text/event-stream")
+                    handler.end_headers()
+                    handler.wfile.write(sse(*text_events()[:2]))
+                    handler.wfile.flush()
+                    stop_release.wait(8)
+
+                fake.responses.append(stream)
+                await page.locator("#send").click()
+                try:
+                    await expect(page.locator("#status")).to_contain_text("streaming")
+                    await page.locator("#stop").click()
+                    await expect(page.locator("#status")).to_contain_text("stopped")
+                finally:
+                    stop_release.set()
+                await page.locator("#open-settings").click()
+                await page.locator("#chatgpt-sign-out").click()
+                await expect(status).to_contain_text("Local credentials cleared")
+                await expect(status).to_contain_text("Restart is safe")
+                await expect(status).to_contain_text("Remote revocation confirmed")
             assert not failure, "browser interception"
         finally:
             release.set()
@@ -176,7 +273,8 @@ async def check_saved_storage_failure(browser, override):
         thread.start()
         context = None
         try:
-            await asyncio.to_thread(sign_in, fake, server.chatgpt.account_manager())
+            secure = server.chatgpt.account_manager("secure")
+            await asyncio.to_thread(sign_in, fake, secure)
             keyring.fail_get = True
             context = await browser.new_context(service_workers="block")
             origin = urlsplit(server.url).netloc
@@ -192,12 +290,16 @@ async def check_saved_storage_failure(browser, override):
             await page.goto(server.url)
             await page.locator("#open-settings").click()
             await page.locator("#kind").select_option("chatgpt_plan")
-            await expect(page.locator("#chatgpt-storage")).to_contain_text("Secure · Linux Secret Service")
+            await page.locator("#chatgpt-secure").click()
             status = page.locator("#chatgpt-status")
-            command = "python -u -m ui --chatgpt-storage session"
-            if override:
-                command += " --chatgpt-state-dir PATH"
-            await expect(status).to_contain_text(command + ".")
+            await expect(status).to_contain_text("secure_storage_unavailable")
+            await expect(page.locator("#chatgpt-retry-secure")).to_be_visible()
+            await page.locator("#chatgpt-retry-secure").click()
+            await expect(status).to_contain_text("secure_storage_unavailable")
+            await page.locator("#chatgpt-use-session").click()
+            await expect(page.locator("#chatgpt-session")).to_have_attribute("aria-pressed", "true")
+            await expect(page.locator("#chatgpt-sign-in")).to_be_visible()
+            assert server.chatgpt.accounts["secure"] is secure and "session" in server.chatgpt.accounts
             assert state not in await status.text_content(), "private state directory displayed"
             assert not any(req["path"].startswith("/v1/") for req in fake.requests), "unexpected plan dispatch"
             assert not unexpected, "unexpected browser destination"

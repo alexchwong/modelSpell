@@ -138,9 +138,12 @@ def test_denial_cancel_timeout_expiry_and_replay(chatgpt_fake, accounts, plan_pr
     assert accounts.status(plan_profile).credential_state == "ready"  # prior binding intact
 
     cancelled = accounts.start_sign_in()
+    cancelled_query = _query(cancelled)
     cancelled.cancel()
     cancelled.cancel()  # idempotent
-    _assert_refused(lambda: chatgpt_fake.browser(cancelled))  # listener closed or attempt inactive
+    assert not cancelled.authorization_url
+    _assert_refused(lambda: (F.get_local(cancelled_query["redirect_uri"], {
+        "state": cancelled_query["state"], "code": "stale"}), None))
     with pytest.raises(ChatGPTAuthError) as info:
         cancelled.wait(timeout=1)
     assert info.value.reason in ("sign_in_cancelled", "sign_in_finished")
@@ -554,15 +557,33 @@ def test_temporary_and_terminal_refresh_failures(chatgpt_fake, accounts, fake_ke
     assert accounts.status(again.wait(timeout=10)).credential_state == "ready"
 
 
-def test_storage_failure_after_rotation_is_quarantined(chatgpt_fake, accounts, fake_keyring, plan_profile, monkeypatch):
+@pytest.mark.parametrize("revocation, count", [("success", 1), ("unavailable", 2), ("missing", 0),
+                                              ("reopen", 0), ("retry_cleanup", 1), ("reauthorize", 0)])
+def test_storage_failure_after_rotation_is_quarantined(
+        chatgpt_fake, accounts, fake_keyring, plan_profile, monkeypatch, revocation, count):
     from modelspell.chatgpt import ChatGPTAuthError
+    fake = chatgpt_fake
+    before = _record(fake_keyring, accounts, plan_profile)
+    issue = fake._token
+    successor = []
+
+    def rotate(form):
+        status, payload = issue(form)
+        if form["grant_type"] == "refresh_token":
+            if revocation == "missing":
+                payload.pop("refresh_token")
+            successor.append(payload.get("refresh_token"))
+        return status, payload
+
+    monkeypatch.setattr(fake, "_token", rotate)
     _expire(fake_keyring, accounts, plan_profile)
     real_set = fake_keyring.set_password
-    count = {"n": 0}
+    writes = 0
 
     def flaky(service, user, value):
-        count["n"] += 1
-        if count["n"] >= 2:  # the in-progress mark succeeds; the successor write fails
+        nonlocal writes
+        writes += 1
+        if writes >= 2:  # the in-progress mark succeeds; the successor write fails
             raise RuntimeError("synthetic write failure")
         return real_set(service, user, value)
 
@@ -570,8 +591,40 @@ def test_storage_failure_after_rotation_is_quarantined(chatgpt_fake, accounts, f
     with pytest.raises(ChatGPTAuthError) as info:
         complete(Endpoint(kind="chatgpt_plan", profile=plan_profile), "gpt-test", "hi")
     assert info.value.reason == "renewal_persist_failed" and not _inference_posts(chatgpt_fake)
-    assert plan_profile.id in accounts._quarantine
+    assert accounts._quarantine == {plan_profile.id: (plan_profile._generation, successor[0])}
     assert accounts.status(plan_profile).credential_state == "renewal_uncertain"
+    with pytest.raises(ChatGPTAuthError) as replay:
+        list_models(Endpoint(kind="chatgpt_plan", profile=plan_profile))
+    assert replay.value.reason == "renewal_uncertain"
+    assert len(_token_posts(fake, "refresh_token")) == 1 and not _inference_posts(fake)
+    if revocation == "unavailable":
+        fake.revoke_status = 503
+    if revocation == "reopen":
+        from modelspell.chatgpt import ChatGPTAccounts
+        app, state = accounts._app_name, accounts._root.parent
+        accounts.close()
+        assert not accounts._quarantine
+        with ChatGPTAccounts(app, state_dir=state) as reopened:
+            (selected,) = reopened.list_profiles()
+            assert reopened.status(selected).credential_state == "renewal_uncertain"
+            outcome = reopened.sign_out(selected)
+    elif revocation == "reauthorize":
+        monkeypatch.setattr(fake_keyring, "set_password", real_set)
+        newer = _fakes().sign_in(fake, accounts, profile=plan_profile)
+        assert newer._generation > plan_profile._generation and not accounts._quarantine
+        outcome = accounts.sign_out(plan_profile)
+        assert accounts.status(newer).credential_state == "ready"
+    else:
+        fake_keyring.fail_delete = revocation == "retry_cleanup"
+        outcome = accounts.sign_out(plan_profile)
+        if revocation == "retry_cleanup":
+            assert not outcome.local_cleared and outcome.restart_safe and outcome.remote_confirmed
+            fake_keyring.fail_delete = False
+            outcome = accounts.sign_out(plan_profile)
+    assert outcome.local_cleared and outcome.restart_safe
+    assert outcome.remote_confirmed == (revocation == "success")
+    assert not accounts._quarantine
+    assert fake.revoked == [successor[0]] * count and before["refresh_token"] not in fake.revoked
 
 
 def test_cancel_during_rotation_persists_successor_and_sends_nothing(chatgpt_fake, accounts, fake_keyring,
@@ -985,10 +1038,11 @@ def test_example_exercise_runs_against_fake(chatgpt_fake, fake_keyring, tmp_path
 def test_close_shuts_listeners_and_refuses_new_attempts(chatgpt_fake, accounts):
     from modelspell.chatgpt import ChatGPTAuthError
     attempt = accounts.start_sign_in()
-    redirect = _query(attempt)["redirect_uri"]
+    query = _query(attempt)
+    redirect = query["redirect_uri"]
     accounts.close()
-    assert attempt.state == "cancelled" and not accounts._attempts
-    _assert_refused(lambda: chatgpt_fake.browser(attempt))
+    assert attempt.state == "cancelled" and not accounts._attempts and not attempt.authorization_url
+    _assert_refused(lambda: (_fakes().get_local(redirect, {"state": query["state"], "code": "stale"}), None))
     with pytest.raises(ChatGPTAuthError) as info:
         accounts.start_sign_in()
     assert info.value.reason == "manager_closed"
@@ -1173,7 +1227,7 @@ def test_session_sign_out_during_rotation(chatgpt_fake, tmp_path, monkeypatch, r
         assert not _inference_posts(chatgpt_fake)
         assert result.local_cleared and result.restart_safe
         assert result.remote_confirmed is (result_kind == "success")
-        expected = {"success": successors, "uncertain": [record["refresh_token"]], "timeout": []}
+        expected = {"success": successors, "uncertain": [], "timeout": []}
         assert chatgpt_fake.revoked == expected[result_kind]
 
 
@@ -1330,3 +1384,321 @@ def test_signing_key_diagnostics(chatgpt_fake, accounts, monkeypatch, failure, e
         _fakes().sign_in(fake, accounts)
     assert info.value.diagnostic == expected and "private-sentinel" not in str(info.value)
     assert not _inference_posts(fake)
+
+
+@pytest.fixture
+def token_clock(monkeypatch, chatgpt_fake):
+    """Control time at the two verifiers and waits without changing the host clock."""
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    import chatgpt_fake as fixture
+    from jwt import api_jwt
+    from modelspell import chatgpt
+
+    wall, mono = int(time.time()), time.monotonic()
+    clock = SimpleNamespace(wall=wall, mono=mono, advance_wall=5, advance_mono=5, waits=0, on_wait=None)
+
+    def wait(_):
+        clock.waits += 1
+        if clock.on_wait:
+            clock.on_wait()
+        clock.wall += clock.advance_wall
+        clock.mono += clock.advance_mono
+
+    class VerificationTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromtimestamp(clock.wall, tz)
+
+    samples = SimpleNamespace(time=lambda: clock.wall, monotonic=lambda: clock.mono, sleep=wait)
+    monkeypatch.setattr(chatgpt, "time", samples)
+    monkeypatch.setattr(api_jwt, "datetime", VerificationTime)
+    monkeypatch.setattr(fixture, "time", SimpleNamespace(time=samples.time, monotonic=samples.monotonic,
+                                                       sleep=time.sleep))
+    chatgpt_fake.token_server_time = wall + 20
+    return clock
+
+
+@pytest.mark.parametrize("claim", ["iat", "nbf"])
+@pytest.mark.parametrize("lead, succeeds, waits", [(5, True, 0), (8, True, 1), (10, True, 1),
+                                                  (11, False, 1), (100, False, 1)])
+@pytest.mark.parametrize("renew", [False, True], ids=["sign-in", "renewal"])
+def test_token_time_boundaries(chatgpt_fake, accounts, fake_keyring, token_clock, claim, lead, succeeds, waits, renew):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    fake = chatgpt_fake
+    grant = "refresh_token" if renew else "authorization_code"
+    if renew:
+        profile = _fakes().sign_in(fake, accounts)
+        _set_record(fake_keyring, accounts, profile, expires_at=token_clock.wall - 10)
+        fake.refresh_with_identity = True
+        operation = lambda: list_models(Endpoint(kind="chatgpt_plan", profile=profile))
+    else:
+        attempt = accounts.start_sign_in()
+        token_clock.on_wait = lambda: check_time_progress(attempt)
+        assert fake.browser(attempt)[0][0] == 200
+        operation = attempt.wait
+    start = len(fake.requests)
+    fake.id_time_offsets = {claim: lead}
+    if succeeds:
+        result = operation()
+        if renew:
+            assert [model.id for model in result] == ["gpt-test"]
+            assert _record(fake_keyring, accounts, profile)["version"] == 2
+        else:
+            assert accounts.status(result).credential_state == "ready"
+            assert result._generation == 1
+    else:
+        with pytest.raises(ChatGPTAuthError) as error:
+            operation()
+        if renew:
+            assert error.value.reason == "renewal_uncertain" and error.value.diagnostic is None
+            with pytest.raises(ChatGPTAuthError) as subsequent:
+                operation()
+            assert subsequent.value.reason == "renewal_uncertain"
+        else:
+            assert (error.value.reason, error.value.diagnostic) == ("identity_invalid", "token_not_yet_valid")
+            assert accounts.status(accounts.list_profiles()[0]).credential_state == "signed_out"
+    assert token_clock.waits == waits
+    if not renew:
+        assert attempt.time_recheck == ("rechecked" if waits else "not_run")
+        assert attempt.clock_offset_seconds == 19
+        assert not attempt.authorization_url
+        with pytest.raises(AttributeError):
+            attempt.time_recheck = "waiting"
+    assert len(_token_posts(fake, grant)) == 1
+    paths = [request["path"] for request in fake.requests[start:]]
+    assert paths.count("/.well-known/jwks.json") == 1
+    assert paths.count("/v1/models") == int(renew and succeeds)
+    assert not any(request["path"] == "/v1/responses" for request in fake.requests)
+
+
+def check_time_progress(attempt):
+    assert attempt.time_recheck == "waiting" and attempt.clock_offset_seconds == 19
+
+
+@pytest.mark.parametrize("lead, wall_delta, id_lifetime, access_lifetime, verdict", [
+    (11, 8, 3600, 3600, None),
+    (8, 2, 3600, 3600, "token_not_yet_valid"),
+    (8, 3, 3600, 3600, None),
+    (8, 20, 12, 3600, "token_expired"),
+    (8, 20, 3600, 15, "token_response_invalid"),
+    (8, 3, 3600, 4, "token_response_invalid"),
+])
+@pytest.mark.parametrize("renew", [False, True], ids=["sign-in", "renewal"])
+def test_recheck_uses_current_utc_and_original_access_lifetime(
+        chatgpt_fake, accounts, fake_keyring, token_clock, lead, wall_delta, id_lifetime,
+        access_lifetime, verdict, renew):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    fake = chatgpt_fake
+    start = token_clock.wall
+    token_clock.advance_wall = wall_delta
+    if renew:
+        profile = _fakes().sign_in(fake, accounts)
+        _set_record(fake_keyring, accounts, profile, expires_at=start - 10)
+        fake.refresh_with_identity = True
+        endpoint = Endpoint(kind="chatgpt_plan", profile=profile)
+        operation = lambda: list_models(endpoint)
+    else:
+        attempt = accounts.start_sign_in()
+        token_clock.on_wait = lambda: check_time_progress(attempt)
+        assert fake.browser(attempt)[0][0] == 200
+        operation = attempt.wait
+    fake.id_time_offsets = {"iat": lead, "exp": id_lifetime}
+    fake.expires_in = access_lifetime
+    paths_before = len(fake.requests)
+    if verdict is None:
+        result = operation()
+        profile = profile if renew else result
+        record = _record(fake_keyring, accounts, profile)
+        assert record["expires_at"] == min(start + access_lifetime, token_clock.wall + access_lifetime - 5)
+        assert accounts.status(profile).credential_state == "ready"
+    else:
+        with pytest.raises(ChatGPTAuthError) as error:
+            operation()
+        if renew:
+            assert error.value.reason == "renewal_uncertain"
+            assert _record(fake_keyring, accounts, profile)["renewal_in_progress"]
+            with pytest.raises(ChatGPTAuthError) as subsequent:
+                operation()
+            assert subsequent.value.reason == "renewal_uncertain"
+        else:
+            assert verdict in (error.value.reason, error.value.diagnostic)
+            assert accounts.status(accounts.list_profiles()[0]).credential_state == "signed_out"
+    if not renew:
+        assert attempt.clock_offset_seconds is None and attempt.time_recheck == "rechecked"
+    assert token_clock.waits == 1
+    paths = [request["path"] for request in fake.requests[paths_before:]]
+    assert paths.count("/.well-known/jwks.json") == paths.count("/api/accounts/oauth/token") == 1
+    assert paths.count("/v1/models") == int(renew and verdict is None)
+
+
+@pytest.mark.parametrize("fault, expected", [
+    ("audience", "audience_mismatch"), ("nonce", "nonce_invalid"), ("subject", "identity_mismatch"),
+])
+def test_recheck_preserves_full_identity_validation(chatgpt_fake, accounts, plan_profile, token_clock, fault, expected):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    fake = chatgpt_fake
+    attempt = accounts.start_sign_in(profile=plan_profile, reconsent=True)
+    fake.id_time_offsets = {"iat": 8}
+    if fault == "audience":
+        fake.id_overrides = {"aud": "different-client"}
+    elif fault == "nonce":
+        fake.id_overrides = {"nonce": "different-nonce"}
+    assert fake.browser(attempt, sub="different-subject" if fault == "subject" else "user-1")[0][0] == 200
+    with pytest.raises(ChatGPTAuthError) as error:
+        attempt.wait()
+    assert expected in (error.value.reason, error.value.diagnostic)
+    assert token_clock.waits == 1 and attempt.time_recheck == "rechecked"
+    assert accounts.status(plan_profile).credential_state == "ready"
+
+
+@pytest.mark.parametrize("interrupt, expected", [
+    ("short-budget", "token_not_yet_valid"), ("caller", "cancelled"), ("attempt", "sign_in_cancelled"),
+    ("close", "manager_closed"), ("late", "sign_in_timeout"), ("expiry", "sign_in_expired"),
+])
+def test_time_recheck_is_bounded(chatgpt_fake, accounts, token_clock, monkeypatch, interrupt, expected):
+    from modelspell import chatgpt
+
+    if interrupt == "expiry":
+        monkeypatch.setattr(chatgpt, "ATTEMPT_LIFETIME", 5.5)
+    attempt = accounts.start_sign_in()
+    handle = CancelHandle()
+    chatgpt_fake.id_time_offsets = {"iat": 8}
+    assert chatgpt_fake.browser(attempt)[0][0] == 200
+    token_clock.on_wait = {"caller": handle.cancel, "attempt": attempt.cancel, "close": accounts.close}.get(interrupt)
+    if interrupt in ("late", "expiry"):
+        token_clock.advance_mono = token_clock.advance_wall = 7
+    timeout = {"short-budget": 4, "late": 6}.get(interrupt, 30)
+    with pytest.raises((Cancelled, chatgpt.ChatGPTAuthError)) as error:
+        attempt.wait(timeout=timeout, cancel=handle)
+    if interrupt == "caller":
+        assert isinstance(error.value, Cancelled) and error.value.sent
+    else:
+        assert expected in (error.value.reason, error.value.diagnostic)
+    assert attempt.time_recheck == ("not_run" if interrupt == "short-budget" else "interrupted")
+    assert len(_token_posts(chatgpt_fake, "authorization_code")) == 1
+    if interrupt != "close":
+        assert accounts.status(accounts.list_profiles()[0]).credential_state == "signed_out"
+
+
+def test_rotating_identity_recheck_real_elapsed(chatgpt_fake, accounts, fake_keyring, plan_profile, monkeypatch):
+    from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError
+
+    fake = chatgpt_fake
+    _expire(fake_keyring, accounts, plan_profile)
+    fake.refresh_with_identity = True
+    fake.id_time_offsets = {"iat": 8}
+    verify = ChatGPTAccounts._verify_id_token
+    observed = []
+    identity = None
+
+    def observe(jwt, key, token, *args):
+        nonlocal identity
+        if identity is None:
+            identity = token
+        assert identity == token
+        try:
+            claims = verify(jwt, key, token, *args)
+        except ChatGPTAuthError as exc:
+            observed.append(exc.diagnostic)
+            raise
+        observed.append("verified")
+        return claims
+
+    monkeypatch.setattr(ChatGPTAccounts, "_verify_id_token", staticmethod(observe))
+    old = _record(fake_keyring, accounts, plan_profile)
+    endpoint = Endpoint(kind="chatgpt_plan", profile=plan_profile)
+    start = len(fake.requests)
+    assert [model.id for model in list_models(endpoint)] == ["gpt-test"]
+    assert time.monotonic() - fake.id_issued_at >= 5
+    assert observed == ["token_not_yet_valid", "verified"]
+    current = _record(fake_keyring, accounts, plan_profile)
+    assert current["refresh_token"] != old["refresh_token"] and old["refresh_token"] not in fake.refresh
+    assert current["version"] == old["version"] + 1 and not current["renewal_in_progress"]
+    assert accounts.status(plan_profile).credential_state == "ready"
+    assert [request["path"] for request in fake.requests[start:]] == [
+        "/api/accounts/oauth/token", "/.well-known/jwks.json", "/v1/models"]
+    assert fake.requests[-1]["headers"]["authorization"] == "Bearer " + current["access_token"]
+    assert not any(request["path"] == "/v1/responses" for request in fake.requests)
+
+
+@pytest.mark.parametrize("fields, start, end, expected", [
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT")], (100, 10), (100.5, 10.5), 8),
+    ([("Date", "Thu, 01 Jan 1970 00:01:30 GMT")], (100, 10), (100.5, 10.5), -9),
+    ([("Date", "Thu, 01 Jan 1970 00:01:40 GMT")], (100, 10), (100.5, 10.5), 0),
+    ([("Date", "Thu, 01 Jan 1970 01:01:50 GMT")], (100, 10), (100.5, 10.5), 3600),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT")], (100, 10), (100.5, 13), None),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT")], (100, 10), (102, 10.5), None),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT")], (100, 10), (99, 10.5), None),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT")], (100, 10), (100, 9.9), None),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT")], (float("nan"), 10), (100, 10.5), None),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT"), ("Age", "0")], (100, 10), (100.5, 10.5), None),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT"), ("Date", "Thu, 01 Jan 1970 00:01:50 GMT")],
+     (100, 10), (100.5, 10.5), None),
+    ([("Date", "Thu, 01 Jan 1970 00:01:50 GMT, Thu, 01 Jan 1970 00:01:50 GMT")],
+     (100, 10), (100.5, 10.5), None),
+    ([("Date", "Thu, 99 Jan 1970 00:01:50 GMT")], (100, 10), (100.5, 10.5), None),
+    ([], (100, 10), (100.5, 10.5), None),
+])
+def test_service_time_estimate(fields, start, end, expected):
+    from email.message import Message
+    from modelspell.chatgpt import _service_clock_offset
+
+    headers = Message()
+    for name, value in fields:
+        headers[name] = value
+    assert _service_clock_offset(headers, start, end) == expected
+
+
+@pytest.mark.parametrize("race", ["sign-out", "returning-sign-in"])
+def test_interactive_recheck_cannot_commit_a_stale_generation(
+        chatgpt_fake, accounts, plan_profile, token_clock, race):
+    from modelspell.chatgpt import ChatGPTAuthError
+
+    fake = chatgpt_fake
+    attempt = accounts.start_sign_in(profile=plan_profile)
+    fake.id_time_offsets = {"iat": 8}
+    assert fake.browser(attempt)[0][0] == 200
+
+    def concurrent_change():
+        if race == "sign-out":
+            assert accounts.sign_out(plan_profile).local_cleared
+        else:
+            fake.id_time_offsets = {}
+            replacement = _fakes().sign_in(fake, accounts, profile=plan_profile)
+            assert replacement._generation == plan_profile._generation + 1
+
+    token_clock.on_wait = concurrent_change
+    with pytest.raises(ChatGPTAuthError) as error:
+        attempt.wait()
+    assert error.value.reason == "sign_in_finished"
+    assert attempt.time_recheck == "rechecked"
+    (current,) = accounts.list_profiles()
+    if race == "sign-out":
+        assert accounts.status(current).credential_state == "signed_out"
+    else:
+        assert current._generation == plan_profile._generation + 1
+        assert accounts.status(current).credential_state == "ready"
+
+
+def test_cancel_during_rotating_time_recheck_persists_successor(
+        chatgpt_fake, accounts, fake_keyring, token_clock):
+    fake = chatgpt_fake
+    profile = _fakes().sign_in(fake, accounts)
+    endpoint = Endpoint(kind="chatgpt_plan", profile=profile)
+    _set_record(fake_keyring, accounts, profile, expires_at=token_clock.wall - 10)
+    fake.refresh_with_identity = True
+    fake.id_time_offsets = {"nbf": 8}
+    handle = CancelHandle()
+    token_clock.on_wait = handle.cancel
+    with pytest.raises(Cancelled) as cancelled:
+        complete(endpoint, "gpt-test", "synthetic", cancel=handle)
+    assert not cancelled.value.sent and not _inference_posts(fake)
+    assert token_clock.waits == 1
+    assert accounts.status(profile).credential_state == "ready"
+    assert list_models(endpoint)[0].id == "gpt-test"
+    assert len(_token_posts(fake, "refresh_token")) == 1

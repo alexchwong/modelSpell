@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -24,6 +25,7 @@ import urllib.parse
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from email.utils import format_datetime, parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Iterator
@@ -55,6 +57,7 @@ _REFRESH_MARGIN = 120.0  # renew this long before access-token expiry
 _LOCK_WAIT = 60.0
 _AUTH_TIMEOUT = 30.0
 _LEEWAY = 5
+_TIME_RECHECK_DELAY = 5.0
 _PROFILE_ID = re.compile(r"prof_[0-9a-f]{32}")
 _CLIENT_ID = re.compile(r"[A-Za-z0-9_.\-]{1,200}")
 _CRITICAL = ("code", "state", "error", "client_id", "scope")
@@ -151,6 +154,10 @@ def _auth_error(message: str, reason: str, **kw: Any) -> ChatGPTAuthError:
 
 # --- authorization-server HTTP (no redirects, TLS verified, redacted) --------------------------------
 
+def _invalid_identity(diagnostic: str) -> ChatGPTAuthError:
+    return _auth_error("ID token validation failed", "identity_invalid", diagnostic=diagnostic)
+
+
 def _auth_call(url: str, timeout: float, secret_values=()) -> _http.Call:
     values = tuple(s for s in secret_values if isinstance(s, str) and s)
     encoded = tuple(urllib.parse.quote_plus(s) for s in values)
@@ -158,22 +165,67 @@ def _auth_call(url: str, timeout: float, secret_values=()) -> _http.Call:
                       secrets=values + encoded)
 
 
+@dataclass
+class _ExchangeTiming:
+    wall: float = 0.0
+    monotonic: float = 0.0
+    clock_offset: int | None = None
+    measure_service_clock: bool = False
+
+
+def _service_clock_offset(headers, start, end) -> int | None:
+    """Bound service UTC minus local UTC using only the immediate response headers."""
+    try:
+        s, m0 = start
+        e, m1 = end
+        elapsed = m1 - m0
+        if (not all(math.isfinite(x) for x in (s, m0, e, m1))
+                or not 0 <= elapsed <= 2 or e < s or abs(e - s - elapsed) > 1):
+            return None
+        dates = headers.get_all("Date", [])
+        if (len(dates) != 1 or any(name in headers for name in ("Age", "Cache-Status", "X-Cache", "CF-Cache-Status"))
+                or not re.fullmatch(r"[A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT",
+                                    dates[0])):
+            return None
+        date = parsedate_to_datetime(dates[0])
+        if format_datetime(date, usegmt=True) != dates[0]:
+            return None
+        d = date.timestamp()
+        lo, hi = d - e - 1, d - s + 1
+        return int(max(-3600, min(3600, lo if lo > 0 else min(0, hi))))
+    except (AttributeError, TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def _clock_sample():
+    try:
+        return time.time(), time.monotonic()
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
 def _post_form(url: str, fields: dict, timeout: float, secret_values=(), expect_json: bool = True,
-               *, deadline: float | None = None) -> Any:
+               *, deadline: float | None = None, timing: _ExchangeTiming | None = None) -> Any:
     """POST a form. Errors carry `_auth_sent`: False only when no byte of the request was written."""
     sensitive_fields = ("code", "code_verifier", "id_token_hint", "refresh_token", "token")
     call = _auth_call(url, timeout, (*secret_values, *(fields.get(name) for name in sensitive_fields)))
     data = urllib.parse.urlencode(fields).encode("ascii")
     with _auth_watch(deadline) as watch:
-        return _send_form(call, data, watch, expect_json)
+        return _send_form(call, data, watch, expect_json, timing)
 
 
-def _send_form(call, data, watch, expect_json):
+def _send_form(call, data, watch, expect_json, timing):
     try:
         with watch:
+            start = _clock_sample() if timing and timing.measure_service_clock else None
             response = _http._request(call, {"Content-Type": "application/x-www-form-urlencoded",
                                              "Accept": "application/json"}, data, None, watch)
             try:
+                if timing is not None:
+                    end = _clock_sample()
+                    timing.wall, timing.monotonic = end if end is not None else (time.time(), time.monotonic())
+                    if start is not None and end is not None:
+                        timing.clock_offset = _service_clock_offset(response.headers, start, end)
                 if expect_json:
                     return _http.read_json(call, response, watch=watch)
                 watch.commit()
@@ -289,6 +341,14 @@ def _tokens(doc: Any, *, require_id: bool, now: float) -> _Tokens:
     if earliest is not None and parsed_earliest is None:
         raise ValueError("token response has an invalid earliest_refresh_at")
     return _Tokens(access, refresh, id_token, scope, now + float(expires_in), parsed_earliest)
+
+
+def _access_expiry(tokens: _Tokens, receipt: _ExchangeTiming) -> float:
+    now = time.time()
+    remaining = tokens.expires_at - receipt.wall - (time.monotonic() - receipt.monotonic)
+    if remaining <= 0 or tokens.expires_at <= now:
+        raise ValueError("access token expired before credentials could be stored")
+    return min(tokens.expires_at, now + remaining)
 
 
 # --- public value types -----------------------------------------------------------------------------
@@ -529,6 +589,8 @@ class SignInAttempt:
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._state = "pending"
+        self._clock_offset_seconds: int | None = None
+        self._time_recheck = "not_run"
         self._result: tuple | None = None
         self._waiting = False
         self._created = time.monotonic()
@@ -571,6 +633,61 @@ class SignInAttempt:
     def state(self) -> str:
         """pending, received, completed, failed, cancelled or expired."""
         return self._state
+
+    @property
+    def clock_offset_seconds(self) -> int | None:
+        """Conservative service UTC minus local UTC, when available."""
+        with self._lock:
+            return self._clock_offset_seconds
+
+    @property
+    def time_recheck(self) -> str:
+        """Local time recheck progress for this attempt."""
+        with self._lock:
+            return self._time_recheck
+
+    def _check_recheck_budget(self, caller_deadline, lock_deadline, cancel):
+        # The caller holds the attempt lock.
+        self._manager._check_open()
+        now = time.monotonic()
+        if self._state == "expired" or now >= self._expires:
+            raise _auth_error("the sign-in attempt expired after five minutes", "sign_in_expired")
+        if cancel is not None and cancel.cancelled:
+            exc = Cancelled("sign-in cancelled")
+            exc.sent = True
+            raise exc
+        if self._state != "received":
+            raise _auth_error("the sign-in attempt was cancelled", "sign_in_cancelled")
+        if now >= caller_deadline:
+            raise _auth_error("sign-in was not completed before the timeout", "sign_in_timeout")
+        if now >= lock_deadline:
+            raise _auth_error("the registration is busy in another process", "session_busy")
+        return now
+
+    def _pause_for_recheck(self, caller_deadline, lock_deadline, cancel):
+        with self._lock:
+            start = self._check_recheck_budget(caller_deadline, lock_deadline, cancel)
+            wake = start + _TIME_RECHECK_DELAY
+            if wake >= min(caller_deadline, lock_deadline, self._expires):
+                return False
+            before = _clock_sample()
+            self._time_recheck = "waiting"
+        recheck = False
+        try:
+            while True:
+                with self._lock:
+                    now = self._check_recheck_budget(caller_deadline, lock_deadline, cancel)
+                    if now >= wake:
+                        recheck = True
+                        return True
+                time.sleep(min(0.05, wake - now))
+        finally:
+            after = _clock_sample()
+            with self._lock:
+                if (before is None or after is None or not all(map(math.isfinite, (*before, *after)))
+                        or abs((after[0] - before[0]) - (after[1] - before[1])) > 1):
+                    self._clock_offset_seconds = None
+                self._time_recheck = "rechecked" if recheck else "interrupted"
 
     def __repr__(self) -> str:
         return f"SignInAttempt(state={self._state!r}, expires_in={self.expires_in:.0f})"
@@ -618,6 +735,7 @@ class SignInAttempt:
 
     def _clear_secrets(self) -> None:
         self._verifier = self._nonce = self._state_token = None
+        self._url = ""
         self._result = None
 
     def _on_callback(self, path: str, host: str | None) -> tuple[int, str]:
@@ -708,7 +826,7 @@ class SignInAttempt:
                 self._set("failed")
                 raise _auth_error(f"rejected sign-in callback: {result[1]}", "invalid_callback")
             try:
-                profile = self._manager._complete_sign_in(self, result[1], result[2], cancel)
+                profile = self._manager._complete_sign_in(self, result[1], result[2], cancel, deadline)
             except BaseException:
                 self._set("failed")
                 raise
@@ -795,7 +913,7 @@ class ChatGPTAccounts:
         self._incomplete: dict[tuple[str, int], bool] = {}
         self._inflight: dict[tuple[str, int], set[CancelHandle]] = {}
         self._last_turn: dict[tuple[str, int], tuple[float, str | None]] = {}
-        self._quarantine: dict[str, dict] = {}
+        self._quarantine: dict[str, tuple[int, str | None]] = {}
         self._session_revocations: dict[tuple[str, int], tuple[str | None, bool]] = {}
         self._attempts: set[SignInAttempt] = set()
         self._oidc: dict | None = None
@@ -1072,7 +1190,7 @@ class ChatGPTAccounts:
 
     def sign_out(self, profile: ChatGPTProfile, *, timeout: float = 15.0) -> SignOutResult:
         """Stop local use now, then try revocation and credential deletion within `timeout` (§5.5)."""
-        self._check_profile_for_cleanup(profile)
+        self._check_profile(profile)
         if not (isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout <= 300):
             raise ConfigError("timeout must be a number > 0 and <= 300 seconds")
         deadline = time.monotonic() + timeout
@@ -1084,11 +1202,6 @@ class ChatGPTAccounts:
             self._fenced.add(key)
             handles = self._inflight.pop(key, set())
             self._last_turn.pop(key, None)
-            quarantined = self._quarantine.get(pid)
-            if quarantined is not None and quarantined.get("generation") == generation:
-                self._quarantine.pop(pid)
-            else:
-                quarantined = None
             if session_only:
                 record = self._store.get(pid)
                 if record is not None and record.get("generation") == generation:
@@ -1128,14 +1241,15 @@ class ChatGPTAccounts:
                 except _StorageError:
                     record = None
                 had_record = record is not None and record.get("generation") == generation
-                token_ref = record.get("refresh_token") if had_record else None
-                if quarantined is not None:
-                    token_ref = quarantined.get("refresh_token")
+                token_ref = (record.get("refresh_token")
+                             if had_record and not record.get("renewal_in_progress") else None)
                 deleted = self._delete_generation(pid, generation, deadline=deadline)
-                # A lost renewal reply leaves the current remote token unknown.
-                remote = self._revoke(token_ref, client_id, deadline) and (
-                    quarantined is not None or not (had_record and record.get("renewal_in_progress"))
-                )
+                with self._lock:
+                    quarantined = self._quarantine.get(pid)
+                    if quarantined is not None and quarantined[0] == generation:
+                        self._quarantine.pop(pid)
+                        token_ref = quarantined[1] if not replaced else None
+                remote = self._revoke(token_ref, client_id, deadline)
                 if deleted and invalidated and not replaced and meta.get("pending_cleanup"):
                     self._metadata_io(deadline, lock_fd, lambda: self._write_meta(
                         dict(meta, pending_cleanup=False), deadline=deadline))
@@ -1174,12 +1288,7 @@ class ChatGPTAccounts:
             finally:
                 with self._lock:
                     self._session_revocations.pop(key, None)
-        return self._revoke(token, client_id, deadline) and not uncertain
-
-    def _check_profile_for_cleanup(self, profile: Any) -> None:
-        if not _plan.is_profile(profile) or profile._manager is not self:
-            raise ConfigError("profile must be a ChatGPTProfile from this ChatGPTAccounts manager")
-        self._check_open()
+        return not uncertain and self._revoke(token, client_id, deadline)
 
     def _delete_generation(self, pid: str, generation: int, *, deadline: float | None = None) -> bool:
         """Delete the secret record unless it belongs to a newer generation; True when verified absent."""
@@ -1237,26 +1346,24 @@ class ChatGPTAccounts:
             self._oidc = config
         return config
 
-    def _validate_id_token(self, token: str, client_id: str, *, nonce: str | None, subject: str | None) -> dict:
+    def _validate_id_token(self, token: str, client_id: str, *, nonce: str | None, subject: str | None,
+                           pause) -> dict:
         jwt, _ = _deps()
         config = self._oidc_config(_AUTH_TIMEOUT)
-
-        def invalid(diagnostic: str) -> ChatGPTAuthError:
-            return _auth_error("ID token validation failed", "identity_invalid", diagnostic=diagnostic)
 
         try:
             header = jwt.get_unverified_header(token)  # only to select a trusted key by kid
         except (jwt.PyJWTError, ValueError, TypeError):
-            raise invalid("token_invalid") from None
+            raise _invalid_identity("token_invalid") from None
         rejected_key = "signing_key_or_signature_rejected"
         if header.get("alg") != "RS256":
-            raise invalid(rejected_key)
+            raise _invalid_identity(rejected_key)
         try:
             keys = _get_json(config["jwks_uri"], _AUTH_TIMEOUT)
         except ResponseFormatError:
-            raise invalid(rejected_key) from None
+            raise _invalid_identity(rejected_key) from None
         except ModelSpellError:
-            raise invalid("signing_keys_unavailable") from None
+            raise _invalid_identity("signing_keys_unavailable") from None
         try:
             if not isinstance(keys, dict) or not isinstance(keys.get("keys"), list):
                 raise ValueError()
@@ -1268,42 +1375,52 @@ class ChatGPTAccounts:
             if key.key_size < 2048:
                 raise ValueError()
         except Exception:
-            raise invalid(rejected_key) from None
+            raise _invalid_identity(rejected_key) from None
+        try:
+            return self._verify_id_token(jwt, key, token, client_id, nonce, subject)
+        except ChatGPTAuthError as exc:
+            if (exc.reason, exc.diagnostic) != ("identity_invalid", "token_not_yet_valid") or not pause():
+                raise
+        return self._verify_id_token(jwt, key, token, client_id, nonce, subject)
+
+    @staticmethod
+    def _verify_id_token(jwt, key, token, client_id, nonce, subject):
+        rejected_key = "signing_key_or_signature_rejected"
         required = ["iss", "aud", "sub", "exp", "iat"] + (["nonce"] if nonce is not None else [])
         try:
             claims = jwt.decode(token, key, algorithms=["RS256"], audience=client_id, issuer=ISSUER,
                                 leeway=_LEEWAY, options={"require": required})
         except jwt.InvalidSignatureError:
-            raise invalid(rejected_key) from None
+            raise _invalid_identity(rejected_key) from None
         except jwt.InvalidIssuerError:
-            raise invalid("issuer_mismatch") from None
+            raise _invalid_identity("issuer_mismatch") from None
         except jwt.InvalidAudienceError:
-            raise invalid("audience_mismatch") from None
+            raise _invalid_identity("audience_mismatch") from None
         except jwt.ExpiredSignatureError:
-            raise invalid("token_expired") from None
+            raise _invalid_identity("token_expired") from None
         except jwt.ImmatureSignatureError:
-            raise invalid("token_not_yet_valid") from None
+            raise _invalid_identity("token_not_yet_valid") from None
         except jwt.MissingRequiredClaimError as exc:
-            raise invalid("nonce_invalid" if nonce is not None and exc.claim == "nonce" else "token_invalid") from None
+            raise _invalid_identity("nonce_invalid" if nonce is not None and exc.claim == "nonce" else "token_invalid") from None
         except Exception:
-            raise invalid("token_invalid") from None
+            raise _invalid_identity("token_invalid") from None
         if nonce is not None and not _matches_ascii(claims.get("nonce"), nonce):
-            raise invalid("nonce_invalid")
+            raise _invalid_identity("nonce_invalid")
         if not isinstance(claims.get("sub"), str) or not claims["sub"]:
-            raise invalid("token_invalid")
+            raise _invalid_identity("token_invalid")
         if isinstance(claims.get("aud"), list) and len(claims["aud"]) > 1 and claims.get("azp") != client_id:
-            raise invalid("authorized_party_mismatch")
+            raise _invalid_identity("authorized_party_mismatch")
         if "sid" in claims and (not isinstance(claims["sid"], str) or not claims["sid"]):
-            raise invalid("token_invalid")
+            raise _invalid_identity("token_invalid")
         if isinstance(claims.get("iat"), (int, float)) and claims["iat"] > time.time() + _LEEWAY:
-            raise invalid("token_not_yet_valid")
+            raise _invalid_identity("token_not_yet_valid")
         if subject is not None and claims["sub"] != subject:
             raise _auth_error("the signed-in account differs from the selected registration", "identity_mismatch")
         return claims
 
     # -- sign-in completion --
     def _complete_sign_in(self, attempt: SignInAttempt, code: str, client_id: str,
-                          cancel: CancelHandle | None) -> ChatGPTProfile:
+                          cancel: CancelHandle | None, caller_deadline: float) -> ChatGPTProfile:
         _, WebApplicationClient = _deps()
         self._check_open()
         if cancel is not None and cancel.cancelled:
@@ -1331,9 +1448,10 @@ class ChatGPTAccounts:
         body = WebApplicationClient(client_id).prepare_request_body(
             code=code, redirect_uri=attempt._redirect_uri, include_client_id=True,
             code_verifier=attempt._verifier, resource=RESOURCE)
+        receipt = _ExchangeTiming(measure_service_clock=True)
         try:
             doc = _post_form(TOKEN_URL, dict(urllib.parse.parse_qsl(body)), _AUTH_TIMEOUT,
-                             (code, attempt._verifier, attempt._url))
+                             (code, attempt._verifier, attempt._url), timing=receipt)
         except ChatGPTAuthError as exc:
             if exc.code == "invalid_grant":
                 raise _auth_error("the authorization code was refused; start sign-in again", "invalid_grant",
@@ -1346,11 +1464,17 @@ class ChatGPTAccounts:
                              reason="token_exchange_failed") from None
         except ModelSpellError as exc:
             raise _auth_error(f"token exchange failed: {type(exc).__name__}", "token_exchange_failed") from None
+        with attempt._lock:
+            attempt._clock_offset_seconds = receipt.clock_offset
         try:
-            tokens = _tokens(doc, require_id=True, now=time.time())
+            tokens = _tokens(doc, require_id=True, now=receipt.wall)
         except ValueError as exc:
             raise _auth_error(f"unusable token response: {exc}", "token_response_invalid") from None
-        claims = self._validate_id_token(tokens.id_token, client_id, nonce=attempt._nonce, subject=subject)
+        claims = self._validate_id_token(
+            tokens.id_token, client_id, nonce=attempt._nonce, subject=subject,
+            pause=lambda: attempt._pause_for_recheck(caller_deadline, deadline, cancel))
+        rechecked = attempt.time_recheck == "rechecked"
+        commit_deadline = min(deadline, caller_deadline, attempt._expires) if rechecked else deadline
         with attempt._lock:
             if attempt._state != "received":
                 raise _auth_error("the sign-in attempt was cancelled", "sign_in_cancelled")
@@ -1358,7 +1482,10 @@ class ChatGPTAccounts:
             and claims["email"] else None
         name = claims.get("name") if isinstance(claims.get("name"), str) and claims["name"] else None
         try:
-            with self._locked(pid, deadline, cancel=None):
+            with self._locked(pid, commit_deadline, cancel=cancel if rechecked else None):
+                with attempt._lock:
+                    if rechecked:
+                        attempt._check_recheck_budget(caller_deadline, deadline, cancel)
                 meta = self._load_meta(pid)
                 previous = (pid, meta["generation"])
                 with self._lock:
@@ -1376,20 +1503,33 @@ class ChatGPTAccounts:
                 if meta.get("subject") not in (None, claims["sub"]):
                     raise _auth_error("the signed-in account differs from the selected registration",
                                       "identity_mismatch")
-                if (incomplete or meta.get("pending_cleanup")) and not self._delete_generation(pid, meta["generation"]):
-                    raise _auth_error("an earlier sign-out left credentials behind; retry sign_out() for this "
-                                      "registration first", "incomplete_sign_out")
+                if incomplete or meta.get("pending_cleanup"):
+                    try:
+                        _access_expiry(tokens, receipt)
+                    except ValueError:
+                        raise _auth_error("access token expired before sign-in completed",
+                                          "token_response_invalid") from None
+                    if not self._delete_generation(pid, meta["generation"]):
+                        raise _auth_error("an earlier sign-out left credentials behind; retry sign_out() for this "
+                                          "registration first", "incomplete_sign_out")
                 generation = max(int(meta.get("generation") or 0), int(meta.get("invalidated_through") or 0)) + 1
                 record = {"schema": _SCHEMA, "generation": generation, "version": 1, "subject": claims["sub"],
                           "client_id": client_id, "access_token": tokens.access_token,
                           "refresh_token": tokens.refresh_token, "id_token": tokens.id_token,
-                          "scope": list(tokens.scope or ()), "expires_at": tokens.expires_at,
+                          "scope": list(tokens.scope or ()),
                           "earliest_refresh_at": tokens.earliest_refresh_at, "renewal_in_progress": False,
                           "unusable": False}
                 try:
                     with attempt._lock, self._lock:
                         self._check_open()
                         key = (pid, meta["generation"])
+                        if rechecked:
+                            attempt._check_recheck_budget(caller_deadline, deadline, cancel)
+                        try:
+                            record["expires_at"] = _access_expiry(tokens, receipt)
+                        except ValueError:
+                            raise _auth_error("access token expired before sign-in completed",
+                                              "token_response_invalid") from None
                         if (attempt._state != "received" or time.monotonic() >= attempt._expires
                                 or (cancel is not None and cancel.cancelled)
                                 or (key in self._fenced and not attempt._was_fenced)):
@@ -1412,10 +1552,15 @@ class ChatGPTAccounts:
                         pass
                     raise _auth_error("could not save the registration state", "state_write_failed") from None
         except _LockTimeout:
+            if rechecked:
+                with attempt._lock:
+                    attempt._check_recheck_budget(caller_deadline, deadline, cancel)
             raise _auth_error("the registration is busy in another process", "session_busy") from None
         with self._lock:
             self._attempts.discard(attempt)
-            self._quarantine.pop(pid, None)
+            quarantined = self._quarantine.get(pid)
+            if quarantined is not None and quarantined[0] < generation:
+                self._quarantine.pop(pid)
             self._incomplete.pop(previous, None)
             self._last_turn.pop(previous, None)
         return self._handle(meta)
@@ -1444,6 +1589,7 @@ class ChatGPTAccounts:
         self._check_open()
         if cancel is not None and cancel.cancelled:  # renewal was finished and persisted first
             raise Cancelled("cancelled before sending")
+        self._check_fence(key)
         return token
 
     def _check_fence(self, key: tuple[str, int]) -> None:
@@ -1486,8 +1632,9 @@ class ChatGPTAccounts:
                 return _auth_error("renewal outcome is uncertain; sign in again", "renewal_uncertain")
             return _auth_error(message, reason, **kw)
 
+        receipt = _ExchangeTiming()
         try:
-            doc = _post_form(TOKEN_URL, fields, _AUTH_TIMEOUT, secret_values)
+            doc = _post_form(TOKEN_URL, fields, _AUTH_TIMEOUT, secret_values, timing=receipt)
         except ChatGPTAuthError as exc:
             if exc.code in _TERMINAL_REFRESH:
                 unusable = dict(record, renewal_in_progress=False, unusable=True, access_token=None,
@@ -1505,23 +1652,34 @@ class ChatGPTAccounts:
                 raise restore("renewal_temporarily_unavailable",
                               f"token renewal is temporarily unavailable ({type(exc).__name__})") from None
             raise _auth_error("renewal outcome is uncertain; sign in again", "renewal_uncertain") from None
+
+        def pause():
+            wake = time.monotonic() + _TIME_RECHECK_DELAY
+            while (remaining := wake - time.monotonic()) > 0:
+                self._check_open()
+                time.sleep(min(0.05, remaining))
+            self._check_open()
+            return True
+
         try:
-            tokens = _tokens(doc, require_id=False, now=time.time())
+            tokens = _tokens(doc, require_id=False, now=receipt.wall)
             if tokens.id_token is not None:
-                self._validate_id_token(tokens.id_token, meta["client_id"], nonce=None, subject=meta.get("subject"))
+                self._validate_id_token(tokens.id_token, meta["client_id"], nonce=None,
+                                        subject=meta.get("subject"), pause=pause)
+            expires_at = _access_expiry(tokens, receipt)
         except (ValueError, ModelSpellError):
             raise _auth_error("renewal returned an unusable response; sign in again", "renewal_uncertain") from None
         scope = list(tokens.scope) if tokens.scope is not None else list(record.get("scope") or ())
         successor = dict(record, version=int(record.get("version") or 0) + 1, access_token=tokens.access_token,
                          refresh_token=tokens.refresh_token, id_token=tokens.id_token or record.get("id_token"),
-                         scope=scope, expires_at=tokens.expires_at, earliest_refresh_at=tokens.earliest_refresh_at,
+                         scope=scope, expires_at=expires_at, earliest_refresh_at=tokens.earliest_refresh_at,
                          renewal_in_progress=False)
         try:
             save(successor)
         except _StorageError:
             with self._lock:
-                if not self._closed and (pid, profile._generation) not in self._fenced:
-                    self._quarantine[pid] = successor  # never dispatched from; reported as uncertain renewal
+                if not self._closed:
+                    self._quarantine[pid] = (profile._generation, tokens.refresh_token)
             raise _auth_error("renewed credentials could not be stored securely; sign in again",
                               "renewal_persist_failed") from None
         if PLAN_SCOPE not in scope:

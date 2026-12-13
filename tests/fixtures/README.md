@@ -33,6 +33,12 @@ browser consent, then failed with `identity_invalid` in session mode. The CLI an
 secure-storage blockers. Catalog, inference and secure persistence were unobserved. Record Linux and
 WSL2 qualification separately when the owner authorizes those runs.
 
+The v3.1 cases generate tokens with specified issued-at or not-before leads and a separately
+controlled synthetic service Date. The installed-wheel sign-in and consuming rotation cases use
+a real +8-second issued-at lead and measure the five-second recovery with the monotonic clock.
+Controlled UTC steps and refusal cases run without modifying the host clock. Chromium intercepts
+external navigation and delivers the synthetic callback to the real local listener.
+
 ## Coverage
 
 | File | Class | Case | Why synthetic |

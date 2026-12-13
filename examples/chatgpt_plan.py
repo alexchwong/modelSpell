@@ -37,14 +37,22 @@ def choose_profile(accounts: ChatGPTAccounts, profile_id: str | None):
         profile = next((profile for profile in profiles if profile.id == profile_id), None)
         if profile is None:
             raise ValueError("the requested profile was not found")
-        if accounts.status(profile).signed_in:
-            return profile
-        attempt = accounts.start_sign_in(profile=profile)
-    else:
-        if profiles:
-            raise ValueError("select an existing registration with --profile-id or use a fresh state directory")
-        attempt = accounts.start_sign_in(label="Trial account")
-    return finish_sign_in(attempt)
+        return profile
+    if profiles:
+        raise ValueError("select an existing registration with --profile-id or use a fresh state directory")
+    return None
+
+
+def timing_fields(attempt):
+    """Record only the public timing observations supported by the installed wheel."""
+    fields = {}
+    offset = getattr(attempt, "clock_offset_seconds", None)
+    if type(offset) is int and -3600 <= offset <= 3600:
+        fields["clock_offset_seconds"] = offset
+    recheck = getattr(attempt, "time_recheck", None)
+    if isinstance(recheck, str) and recheck in ("not_run", "waiting", "rechecked", "interrupted"):
+        fields["time_recheck"] = recheck
+    return fields
 
 
 def private_terminal():
@@ -132,7 +140,8 @@ IDENTITY_DETAILS = {
     "authorized_party_mismatch": "Report the authorized-party check to the maintainer.",
     "nonce_invalid": "Start a fresh sign-in on the same registration.",
     "token_expired": "Compare UTC clocks before retrying.",
-    "token_not_yet_valid": "Compare UTC clocks before retrying.",
+    "token_not_yet_valid": "The token appears early relative to Linux. The cause is uncertain. "
+    "Check time synchronization and compare Windows and Linux UTC if using WSL2.",
     "token_invalid": "Report the validation failure to the maintainer.",
 }
 STORAGE_DETAILS = {
@@ -226,8 +235,7 @@ def auth_only(accounts, profile):
             raise TrialOutcome("blocked", "already_signed_in")
         if state not in ("signed_out", "reauthorization_required", "renewal_uncertain"):
             raise TrialOutcome("blocked", "plan_permission_missing" if state == "identity_only" else state)
-    attempt = accounts.start_sign_in(profile=profile, label="Trial account" if profile is None else None)
-    return finish_sign_in(attempt)
+    return accounts.start_sign_in(profile=profile, label="Trial account" if profile is None else None)
 
 
 def verify(args, mode, state_dir):
@@ -236,6 +244,7 @@ def verify(args, mode, state_dir):
     steps = dict.fromkeys(STEPS, "not_run")
     active = "identity"
     outcome, reason, diagnostic = "passed", None, None
+    attempt = None
     try:
         if args.verify_saved and (not Path(state_dir).is_dir() or not any(Path(state_dir).iterdir())):
             raise TrialOutcome("blocked", "state_directory_missing")
@@ -248,7 +257,8 @@ def verify(args, mode, state_dir):
                 try:
                     if profiles and profile is None:
                         raise TrialOutcome("blocked", "select_profile")
-                    profile = auth_only(accounts, profile)
+                    attempt = auth_only(accounts, profile)
+                    profile = finish_sign_in(attempt)
                 finally:
                     show_profiles(accounts)
             status = accounts.status(profile)
@@ -303,7 +313,7 @@ def verify(args, mode, state_dir):
         action_reason = "transport_unavailable" if isinstance(exc, (ConnectError, RequestTimeout)) else reason
         record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(action_reason, diagnostic))
     record("summary", mode=mode, storage=args.storage, requested=scope, outcome=outcome,
-           reason=reason, diagnostic=diagnostic, steps=steps)
+           reason=reason, diagnostic=diagnostic, steps=steps, **timing_fields(attempt))
     return {"passed": 0, "failed": 1, "blocked": 3, "inconclusive": 3}[outcome]
 
 
@@ -354,12 +364,17 @@ def main() -> int:
 
 def legacy(args):
     state_dir = os.path.abspath(os.path.expanduser(args.state_dir))
+    attempt = None
     try:
         with ChatGPTAccounts(APP_NAME, state_dir=state_dir, storage=args.storage) as accounts:
             profile = choose_profile(accounts, args.profile_id)
+            if profile is None or not accounts.status(profile).signed_in:
+                attempt = accounts.start_sign_in(profile=profile, label="Trial account" if profile is None else None)
+                profile = finish_sign_in(attempt)
             status = accounts.status(profile)
             record("L01_status", signed_in=status.signed_in, plan_access_granted=status.plan_access_granted,
-                   credential_state=status.credential_state, storage=status.storage)
+                   credential_state=status.credential_state, storage=status.storage, **timing_fields(attempt))
+            attempt = None
             if private_terminal():
                 print(f"profile id for --profile-id: {profile.id}", file=sys.stderr)
             if not status.plan_access_granted:
@@ -393,7 +408,8 @@ def legacy(args):
             return 0 if tool_evidence.get("json_ok") and tool_evidence.get("second_turn_clean") else 1
     except EXPECTED_ERRORS as exc:
         _, reason, diagnostic = safe_error(exc)
-        record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(reason, diagnostic))
+        record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(reason, diagnostic),
+               **timing_fields(attempt))
         return 1
 
 

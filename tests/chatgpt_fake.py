@@ -157,6 +157,10 @@ class FakeOpenAI:
         self.refresh_scope = None          # scope string to return on refresh (None: omit the field)
         self.token_extra: dict = {}
         self.id_overrides: dict = {}
+        self.id_time_offsets: dict[str, int] = {}
+        self.id_issued_at = None
+        self.refresh_with_identity = False
+        self.token_server_time = None
         self.signing_key = None            # another RSA key: a bad signature
         self.signing_alg = None            # "none" or "HS256": refused algorithms
         self.expires_in = 3600
@@ -173,6 +177,11 @@ class FakeOpenAI:
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *a):
                 pass
+
+            def date_time_string(self, timestamp=None):
+                if self.path == "/api/accounts/oauth/token" and fake.token_server_time is not None:
+                    timestamp = fake.token_server_time
+                return super().date_time_string(timestamp)
 
             def _record(self, body):
                 entry = {"method": self.command, "path": self.path, "raw": body,
@@ -267,8 +276,10 @@ class FakeOpenAI:
                 "email_verified": True, "name": "Synthetic Person", "sid": "sid_synthetic"}
         if nonce is not None:
             body["nonce"] = nonce
+        body.update({name: now + offset for name, offset in self.id_time_offsets.items()})
         body.update(self.id_overrides)
         body.update(claims)
+        self.id_issued_at = time.monotonic()
         body = {k: v for k, v in body.items() if v is not None}
         alg = self.signing_alg or alg
         if alg == "none":
@@ -319,7 +330,8 @@ class FakeOpenAI:
                     return 400, {"error": "invalid_request"}
                 self.refresh_count += 1
             out = self._issue(info["client_id"], info["sub"], info["scope"])
-            out.pop("id_token", None)
+            if not self.refresh_with_identity:
+                out.pop("id_token", None)
             if self.refresh_scope is None:
                 out.pop("scope")
             else:

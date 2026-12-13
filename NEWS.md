@@ -2,7 +2,7 @@
 
 ## 0.4.2
 
-- Added optional ChatGPT sign-in, account-scoped sessions, subscription responses and safe diagnostics for identity, storage and uncertain renewal failures.
+- Added optional ChatGPT subscription access, account-scoped credentials, in-page storage selection, and bounded rechecks for premature identity tokens.
 
 ## 0.4.1
 

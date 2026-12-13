@@ -310,3 +310,16 @@ Decisions recorded during implementation, within that spec:
 - Malformed nonce and state fail at the existing comparison boundary. A transport error during successor validation after possible refresh consumption reports uncertain renewal immediately, preserving the marker and blocking reuse.
 - Authentication-only and saved verification use the same public account manager. The former stops before model listing. The latter can renew when due, with model requests enabled only by an explicit slug and inference flag.
 - The UI refreshes registration status after a failed attempt and retains the diagnostic. Chromium checks the page behavior on pull requests and devel, where it adds coverage without tying publication to the browser download.
+
+
+## Frictionless ChatGPT authentication v3.1
+
+- D1 keeps the existing ChatGPT extra and introduces an explicit UI choice between session
+  credentials and Secret Service. D2 keeps both managers alive when the user switches draft modes.
+  The saved profile and model change together on Save.
+- D3 permits one full recheck of a newly issued, premature ID token after five monotonic seconds.
+  IAT keeps the required issued-at claim and five-second leeway. Clock steps invalidate stale
+  advice. Validation uses fresh UTC, and the access expiry retains the original wall and elapsed
+  limits. Renewal holds its per-registration lock and preserves the uncertainty marker on failure.
+- Installed-wheel sign-in and rotating renewal both exercise a real wait offline with signed
+  synthetic tokens. [Approved v3.1 spec](https://github.com/alexchwong/modelSpell/blob/dd2f91ef50497b31a7916f5755a67e64f1d89986/docs/modelSpell_chatgpt_frictionless_auth_v3.1.md.txt)

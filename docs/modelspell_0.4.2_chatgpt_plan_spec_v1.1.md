@@ -1,5 +1,10 @@
 # modelSpell 0.4.2: ChatGPT subscription endpoint
 
+
+See the [login diagnostics amendment](modelspell_chatgpt_login_diagnostics_amendment_v1.md) and
+the [approved v3.1 frictionless authentication amendment](https://github.com/alexchwong/modelSpell/blob/dd2f91ef50497b31a7916f5755a67e64f1d89986/docs/modelSpell_chatgpt_frictionless_auth_v3.1.md.txt) for the
+subsequent storage selection, advisory timing and bounded recheck contract.
+
 ## 🟦 ADP implementation specification v1.1
 
 **Date:** 11 December 2026, Australia/Sydney  

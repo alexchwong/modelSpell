@@ -120,7 +120,9 @@ def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monk
     def child(*args, handoff=None, callback=None):
         cmd = [sys.executable, "-c", _CHILD, str(ROOT / "tests"), str(HELPER), fake.base, str(store),
                str(handoff) if handoff else "-", "--state-dir", str(state), *args]
-        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Keep the progress read from buffering later JSON records before communicate().
+        proc = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, bufsize=0)
         try:
             with selectors.DefaultSelector() as selector:
                 selector.register(proc.stdout, selectors.EVENT_READ)
@@ -137,7 +139,7 @@ def test_cli_process_progress_retry_and_saved_reuse(chatgpt_fake, tmp_path, monk
                     assert fake.browser(SimpleNamespace(authorization_url=url), **(callback or {}))[0][0] == 200
             report, errors = proc.communicate(timeout=12)
             assert not errors
-            assert "https://" not in report and "prof_" not in report and "example.test" not in report
+            assert b"https://" not in report and b"prof_" not in report and b"example.test" not in report
             return proc.returncode, [json.loads(line) for line in report.splitlines()]
         finally:
             if proc.poll() is None:
@@ -356,3 +358,35 @@ def test_saved_rejects_bad_times_without_dispatch(trial, chatgpt_fake, fake_keyr
         assert "private-sentinel" not in output
     assert fake.refresh_count == int(rotates)
     assert not any(r["path"].startswith("/v1/") for r in fake.requests)
+
+
+@pytest.mark.parametrize("offset, stage, expected", [
+    (None, "not_run", {"time_recheck": "not_run"}),
+    (True, "interrupted", {"time_recheck": "interrupted"}),
+    (-3600, "rechecked", {"clock_offset_seconds": -3600, "time_recheck": "rechecked"}),
+    (3601, "secret-sentinel", {}),
+    (5.0, [], {}),
+    ("secret-sentinel", None, {}),
+])
+def test_cli_timing_allowlist(trial, offset, stage, expected):
+    from types import SimpleNamespace
+
+    example, _, _ = trial
+    assert example.timing_fields(SimpleNamespace(clock_offset_seconds=offset, time_recheck=stage)) == expected
+    assert example.timing_fields(object()) == {}
+
+
+def test_cli_preserves_timing_fields_after_failed_auth_only(trial, chatgpt_fake, monkeypatch):
+    from modelspell.chatgpt import SignInAttempt
+
+    fake = chatgpt_fake
+    _, _, run = trial
+    fake.id_overrides = {"nonce": "synthetic-wrong-nonce"}
+    fake.token_server_time = int(time.time()) + 20
+    monkeypatch.setattr(SignInAttempt, "open_browser", lambda attempt: fake.browser(attempt)[0][0] == 200)
+    code, records, output = run("--auth-only", "--storage", "session")
+    summary = records[-1]
+    assert code == 1 and summary["diagnostic"] == "nonce_invalid"
+    assert summary["time_recheck"] == "not_run" and 5 < summary["clock_offset_seconds"] <= 20
+    assert "synthetic-wrong-nonce" not in output and "person@example.test" not in output
+    assert not any(request["path"].startswith("/v1/") for request in fake.requests)
