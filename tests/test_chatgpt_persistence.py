@@ -172,6 +172,51 @@ def test_secure_reauthorization_after_corruption(chatgpt_fake, fake_keyring, tmp
             assert exc.value.reason == "connection_changed"
 
 
+@pytest.mark.parametrize("mode", ["file", "secure"])
+@pytest.mark.parametrize("change", [False, True])
+def test_reauthorization_over_interrupted_successor(chatgpt_fake, fake_keyring, tmp_path, monkeypatch, mode, change):
+    from chatgpt_fake import sign_in
+
+    def fail_write(*args, **kwargs):
+        raise OSError("synthetic registration write failure")
+
+    def fail_delete(*args, **kwargs):
+        raise chatgpt._FileStorageError()
+
+    with chatgpt.ChatGPTAccounts(APP, state_dir=tmp_path, storage=mode) as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+        saved = accounts.save_connection(profile, "gpt-test").reference
+        with monkeypatch.context() as failure:
+            failure.setattr(accounts, "_write_meta", fail_write)
+            if mode == "file":
+                failure.setattr(accounts._store, "delete", fail_delete)
+            else:
+                failure.setattr(fake_keyring, "fail_delete", True)
+            with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+                sign_in(chatgpt_fake, accounts, profile=profile)
+            assert exc.value.reason == "state_write_failed"
+
+        assert accounts.status(profile).credential_state == "signed_out"
+        attempt = accounts.start_sign_in(profile=profile)
+        if change:
+            if mode == "file":
+                change_record(secret_path(tmp_path, profile), version=2)
+            else:
+                (key, record), = fake_keyring.records().items()
+                fake_keyring.data[key] = json.dumps(dict(record, version=2))
+        assert chatgpt_fake.browser(attempt)[0][0] == 200
+        if change:
+            with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+                attempt.wait(timeout=10)
+            assert exc.value.reason == "sign_in_finished"
+            assert accounts.status(profile).credential_state == "signed_out"
+        else:
+            assert accounts.status(attempt.wait(timeout=10)).plan_access_granted
+            with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+                accounts.restore_connection(saved)
+            assert exc.value.reason == "connection_changed"
+
+
 def test_storage_resolution_without_a_vault(chatgpt_fake, fake_keyring, tmp_path, monkeypatch):
     from chatgpt_fake import sign_in
 

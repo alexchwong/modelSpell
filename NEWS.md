@@ -2,6 +2,8 @@
 
 ## 0.4.2
 
+- ChatGPT reauthorization can recover file or secure storage after an interrupted sign-in leaves an uncommitted credential.
+
 - ChatGPT reauthorization detects removed credentials, and retrying an unlocked vault restores the saved connection.
 
 - Fresh ChatGPT logins default to file storage. Secure mode requires Linux Secret Service and refuses malformed credentials before renewal.

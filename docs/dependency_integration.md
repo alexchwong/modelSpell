@@ -178,6 +178,8 @@ if saved is not None:
 
 Restore does local validation without a catalog call or automatic sign-in. Handle failures through `account_guidance`. After verified reauthorization of the same registration, call restore again to obtain a fresh handle. When a model is refused as unavailable, drop only its selection and ask for a new model. Call `clear_connection(app, state_dir=state_dir, match=binding.reference)` after sign-out or when removing that selection. Keep the directory private and use the Linux filesystem on WSL2.
 
+If an interrupted sign-in leaves an uncommitted credential for the same registration, reauthorization can recover the profile while that credential remains unchanged. Save the model again to create a new binding.
+
 On sign-out, disable that account's active connection and call `accounts.sign_out(profile)`. Inspect `local_cleared`, `restart_safe`, and `remote_confirmed` separately. Retry incomplete local cleanup and show when remote revocation is unconfirmed. Close the manager at application shutdown. The library handles credential storage and renewal, while the app owns account choice, request context, and user actions. See `Handler._chatgpt_sign_out()` and `ChatGPTUI.close()` in [the UI server](../ui/server.py).
 
 The local developer UI shows one way to orchestrate the public API. It lives in the repository, and its HTTP routes and private helpers are specific to that UI. Use the [public Python API](../README.md#public-api) when integrating your own application.

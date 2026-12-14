@@ -1078,13 +1078,14 @@ class SignInAttempt:
     def _make(cls, manager: "ChatGPTAccounts", profile_id: str | None, label: str, client_id: str,
               reconsent: bool, id_token_hint: str | None, *, baseline: tuple[int, int] = (0, 0),
               had_persistent_record: bool = False, selection_since: int | None = None,
-              was_fenced: bool = False) -> "SignInAttempt":
+              was_fenced: bool = False, stranded_successor: bytes | None = None) -> "SignInAttempt":
         _, WebApplicationClient = _deps()
         self = object.__new__(cls)
         self._manager, self._profile_id, self._label, self._client_id = manager, profile_id, label, client_id
         self._new = profile_id is None
         self._baseline = baseline
         self._had_persistent_record = had_persistent_record
+        self._stranded_successor = stranded_successor
         self._selection_since = selection_since
         self._was_fenced = was_fenced
         self._lock = threading.Lock()
@@ -1701,10 +1702,13 @@ class ChatGPTAccounts:
                     and isinstance(record.get("id_token"), str)):
                 hint = record["id_token"]
                 selection_since = _selection_since(record)
+            stranded_successor = None
+            if self._store.persistent and record is not None:
+                stranded_successor = _stranded_successor_digest(meta, record)
             attempt = SignInAttempt._make(self, profile._id, meta["label"], meta["client_id"], reconsent, hint,
                                           baseline=(generation, meta["invalidated_through"]), was_fenced=fenced,
                                           had_persistent_record=self._store.persistent and record is not None,
-                                          selection_since=selection_since)
+                                          selection_since=selection_since, stranded_successor=stranded_successor)
         with self._lock:
             closed = self._closed
             if not closed:
@@ -2099,8 +2103,12 @@ class ChatGPTAccounts:
                     if current_record is None:
                         raise _auth_error("credentials were removed during sign-in", "sign_in_finished")
                     observed = current_record.get("generation")
-                    if ((attempt._selection_since is not None or (type(observed) is int and observed > 0))
-                            and observed != meta["generation"]):
+                    if attempt._stranded_successor is not None:
+                        changed = _stranded_successor_digest(meta, current_record) != attempt._stranded_successor
+                    else:
+                        changed = ((attempt._selection_since is not None or (type(observed) is int and observed > 0))
+                                   and observed != meta["generation"])
+                    if changed:
                         raise _auth_error("credentials changed during sign-in", "sign_in_finished")
                 if meta.get("subject") not in (None, claims["sub"]):
                     raise _auth_error("the signed-in account differs from the selected registration",
@@ -2362,6 +2370,18 @@ def _valid_credential_record(record: dict) -> bool:
             and isinstance(record.get("id_token"), str) and bool(record["id_token"])
             and (refresh is None or isinstance(refresh, str) and bool(refresh))
             and isinstance(scope, list) and all(isinstance(value, str) for value in scope))
+
+
+def _stranded_successor_digest(meta: dict, record: dict) -> bytes | None:
+    """Identify an owned uncommitted successor without retaining its credentials in the attempt."""
+    if (record.get("generation") == meta["generation"] + 1
+            and record.get("subject") == meta.get("subject") and record.get("client_id") == meta.get("client_id")
+            and _valid_credential_record(record)):
+        try:
+            return hashlib.sha256(json.dumps(record, sort_keys=True).encode()).digest()
+        except RecursionError:
+            return None
+    return None
 
 
 def _state(meta: dict, record: dict | None, generation: int, now: float) -> str:
