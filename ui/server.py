@@ -135,6 +135,10 @@ class BrowserSignIn:
         return result
 
 
+def _account_label(status):
+    return status.email or status.name or status.label
+
+
 class ChatGPTUI:
     """Account and sign-in state owned by one loopback UI server."""
 
@@ -195,7 +199,7 @@ class ChatGPTUI:
             _require_action(accounts.status(profile), "list_models")
         return profile, revision
 
-    def status(self, storage, profile_id, *, model_selected=False):
+    def status(self, storage, profile_id, *, model_selected=False, display_identity=False):
         accounts = self.account_manager(storage)
         selected = accounts.resolve_profile(profile_id) if profile_id else None
         try:
@@ -207,6 +211,17 @@ class ChatGPTUI:
         if profiles and len(profiles) == 1 and not profile_id:
             selected = profiles[0]
         status = accounts.status(selected) if selected else None
+
+        def display_label(profile):
+            if not display_identity:
+                return profile.label
+            if selected and profile.id == selected.id:
+                return _account_label(status)
+            try:
+                return _account_label(accounts.status(profile))
+            except (ModelSpellError, OSError):
+                return profile.label
+
         guidance = account_guidance(status=status, profile_count=len(profiles) if profiles is not None else None,
                                     model_selected=model_selected)
         with self.lock:
@@ -215,11 +230,11 @@ class ChatGPTUI:
             other_mode_busy = bool(operation and operation.active and operation.storage != storage)
             busy = bool(selected and selected.id in self.signing_out)
         return {
-            "profiles": [{"id": profile.id, "label": profile.label}
+            "profiles": [{"id": profile.id, "label": display_label(profile)}
                          for profile in (profiles if profiles is not None else (selected,))],
             "guidance": dataclasses.asdict(guidance),
             "selected": None if not status else {
-                "id": status.profile_id, "label": status.label, "signed_in": status.signed_in,
+                "id": status.profile_id, "label": display_label(selected), "signed_in": status.signed_in,
                 "plan_access_granted": status.plan_access_granted,
                 "credential_state": status.credential_state, "restart_safe": status.sign_out_restart_safe,
                 "signing_out": busy,
@@ -567,7 +582,9 @@ class Handler(BaseHTTPRequestHandler):
                 model_selected = query.get("model_selected", ["0"])[0]
                 if model_selected not in ("0", "1") or (model_selected == "1" and profile is None):
                     raise ChatGPTUIError("invalid_request", "Invalid draft model selection.")
-                data = self.server.chatgpt.status(mode, profile, model_selected=model_selected == "1")
+                data = self.server.chatgpt.status(
+                    mode, profile, model_selected=model_selected == "1",
+                    display_identity=self.headers.get("X-Display-Identity") == "1")
                 return self._send(200, {**data, "server_time_ms": time.time_ns() // 1_000_000})
             except (ModelSpellError, OSError) as exc:
                 return self._chatgpt_error(exc, mode=mode, account_status=not polling)
@@ -721,7 +738,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 profile = connection.profile
                 status = s.chatgpt.account_manager(reference.storage).status(profile)
-                account_label = status.label
+                account_label = _account_label(status) if self.headers.get("X-Display-Identity") == "1" else status.label
                 chatgpt_ready = "send" in account_guidance(status=status, active=True).actions
                 if not chatgpt_ready and reload:
                     # An explicit state reload can see a committed reauthorization from another process.

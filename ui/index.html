@@ -156,17 +156,13 @@
         <label for="chatgpt-profile">ChatGPT account</label>
         <select id="chatgpt-profile"></select>
       </div>
-      <fieldset id="chatgpt-storage-choices">
-        <legend>ChatGPT credential storage</legend>
-        <div id="chatgpt-options"></div>
-        <p id="chatgpt-storage-details"></p>
-        <p id="chatgpt-secure-availability" role="status"></p>
-      </fieldset>
+      <label><input type="checkbox" id="chatgpt-remember" style="width:auto"
+        aria-describedby="chatgpt-storage-details"> Remember me</label>
+      <p id="chatgpt-storage-details"></p>
       <p id="chatgpt-storage"></p>
       <p id="chatgpt-status" role="status"></p>
       <p id="chatgpt-clock" role="status"></p>
-      <button type="button" id="chatgpt-retry-storage" class="hidden">Retry storage</button>
-      <button type="button" id="chatgpt-use-session" class="hidden"></button>
+      <button type="button" id="chatgpt-retry-storage" class="hidden">Try again</button>
       <button type="button" id="chatgpt-retry-status" class="hidden">Retry status</button>
       <div class="row">
         <button type="button" id="chatgpt-sign-in">Sign in with ChatGPT</button>
@@ -220,7 +216,7 @@ const FIELDS = [...NUMERIC, "stop"];
 
 async function api(path, body) {
   const r = await fetch(path, { method: body === undefined ? "GET" : "POST",
-    headers: { "X-Session-Token": TOKEN, "Content-Type": "application/json" },
+    headers: { "X-Session-Token": TOKEN, "Content-Type": "application/json", "X-Display-Identity": "1" },
     body: body === undefined ? undefined : JSON.stringify(body) });
   const j = await r.json();
   if (!r.ok) throw Object.assign(new Error(j.error || r.statusText), {reason: j.reason, diagnostic: j.diagnostic, storage: j.storage, server_time_ms: j.server_time_ms, actions: j.actions});
@@ -280,39 +276,15 @@ function chatGPTNotice(message, reason, diagnostic) {
 
 function paintStorageOptions(draft, locked) {
   const options = state.chatgpt_storage_options || [];
-  const holder = $("chatgpt-options");
-  if (holder.options !== options) {
-    holder.replaceChildren();
-    holder.options = options;
-    for (const option of options) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.id = "chatgpt-" + option.id;
-      button.textContent = option.label;
-      button.setAttribute("aria-describedby", "chatgpt-storage-details");
-      if (option.id === "secure") button.setAttribute("aria-describedby", "chatgpt-secure-availability");
-      button.onclick = () => selectChatGPTMode(option.id);
-      holder.append(button);
-    }
-  }
-  for (const [index, option] of options.entries()) {
-    const button = holder.children[index];
-    button.setAttribute("aria-pressed", String(draft.mode === option.id));
-    button.disabled = locked || draft.mode === option.id || option.available === false
-      || (option.id === "secure" && !secureAvailability?.available);
-  }
-  $("chatgpt-secure-availability").textContent = secureAvailability?.message || "Checking Linux Secret Service…";
+  const remember = $("chatgpt-remember");
+  remember.checked = draft.mode !== "session";
+  remember.disabled = locked;
   const mode = options.find(option => option.id === draft.mode);
   const saved = options.find(option => option.id === state.chatgpt_saved_storage);
-  $("chatgpt-storage-details").textContent = [mode?.disclosure, mode?.prerequisites].filter(Boolean).join(" ");
-  $("chatgpt-storage").textContent = mode && saved && mode.id !== saved.id
-    ? "Editing " + mode.label + ". Saved connection uses " + saved.label + "." : "";
-  const temporary = options.find(option => !option.persistent && option.id !== mode?.id);
-  const shortcut = $("chatgpt-use-session");
-  shortcut.classList.toggle("hidden", !temporary || !hasAction(draft.guidance, "retry_storage"));
-  shortcut.disabled = locked;
-  shortcut.textContent = temporary ? "Use " + temporary.label.toLowerCase() : "";
-  shortcut.onclick = temporary ? () => selectChatGPTMode(temporary.id) : null;
+  $("chatgpt-storage-details").textContent = mode?.id === "secure" ? mode.disclosure
+    : [mode?.disclosure, mode?.prerequisites].filter(Boolean).join(" ");
+  $("chatgpt-storage").textContent = mode && saved && mode.persistent !== saved.persistent
+    ? (saved.persistent ? "Your saved login is remembered on this device." : "Your saved login is for this session only.") : "";
 }
 
 function clockSample() {
@@ -354,8 +326,9 @@ function renderChatGPT(draft) {
   const needsSignIn = hasAction(guidance, "sign_in") || hasAction(guidance, "reauthorize");
   const secureBlocked = draft.mode === "secure" && !secureAvailability?.available;
   const retrySignOut = hasAction(guidance, "retry_cleanup");
-  let status = !draft.mode ? "Choose how to keep your ChatGPT credentials." :
+  let status = !draft.mode ? "Loading ChatGPT accounts…" :
     guidance?.message || (secureBlocked ? "" : "Loading ChatGPT accounts…");
+  if (secureBlocked && secureAvailability?.message) status = secureAvailability.message;
   if (draft.otherModeBusy) status = "A sign-in is active in the other storage mode.";
   if (waiting) {
     status = { pending: "Complete sign-in in your browser.", finishing: "Checking authorization…",
@@ -377,10 +350,10 @@ function renderChatGPT(draft) {
   $("chatgpt-retry-status").classList.toggle("hidden", reconcile !== "failed" && !draft.otherModeBusy
     && !hasAction(guidance, "retry_status"));
   $("chatgpt-retry-status").disabled = locked;
-  $("chatgpt-retry-storage").classList.toggle("hidden", secureAvailability?.available === true
+  $("chatgpt-retry-storage").classList.toggle("hidden", !(secureBlocked && !secureAvailability?.pending)
     && !hasAction(guidance, "retry_storage"));
   $("chatgpt-retry-storage").disabled = locked || secureAvailability?.pending === true;
-  $("chatgpt-profile-row").classList.toggle("hidden", !draft.loaded || !draft.profiles.length);
+  $("chatgpt-profile-row").classList.toggle("hidden", !draft.loaded || draft.profiles.length < 2);
   $("chatgpt-profile").disabled = locked || !hasAction(guidance, "select_profile") || draft.profiles.length < 2;
   $("chatgpt-sign-in").classList.toggle("hidden", !needsSignIn);
   $("chatgpt-sign-in").textContent = account ? "Sign in again" : "Sign in with ChatGPT";
@@ -586,9 +559,20 @@ function enterConnectionSettings() {
   settingsMsg("");
   syncDialogVisibility();
   if ($("kind").value !== CHATGPT) return;
-  selectChatGPTMode(state.chatgpt_draft_override ?? state.chatgpt_saved_storage ?? state.chatgpt_initial_storage);
+  selectChatGPTMode(state.chatgpt_draft_override ?? state.chatgpt_saved_storage ?? null);
   checkSecureAvailability();
 }
+
+function rememberedMode() {
+  const existing = state.chatgpt_draft_override ?? state.chatgpt_saved_storage;
+  if (existing && existing !== "session") return existing;
+  if (!secureAvailability || secureAvailability.pending) return null;
+  return secureAvailability.available ? "secure" : "file";
+}
+
+$("chatgpt-remember").onchange = event => {
+  selectChatGPTMode(event.target.checked ? rememberedMode() : "session");
+};
 
 async function checkSecureAvailability(retry = false) {
   const draft = chatDraft;
@@ -598,13 +582,14 @@ async function checkSecureAvailability(retry = false) {
   try {
     const result = await api("/api/chatgpt/secure-availability");
     probe.available = result.available === true;
-    probe.message = probe.available ? "Linux Secret Service is available." : "Linux Secret Service is unavailable.";
+    if (!probe.available) probe.message = "Could not access your saved login.";
   } catch (error) {
     probe.available = false;
     probe.message = chatGPTNotice(error.message, error.reason, error.diagnostic);
   }
   if (secureAvailability !== probe || !chatDraft || !viewingChatGPT(chatDraft)) return;
   probe.pending = false;
+  if (!chatDraft.mode) return selectChatGPTMode(rememberedMode());
   renderChatGPT(chatDraft);
   if (draft === chatDraft && draft.mode === "secure" && !selectionLocked(draft)) {
     const savedId = state.chatgpt_saved_storage === "secure" ? state.profile_id : "";

@@ -100,13 +100,11 @@ async def check(browser, scenario):
             async def open_session():
                 await page.locator("#open-settings").click()
                 await page.locator("#kind").select_option("chatgpt_plan")
-                session = page.get_by_role("button", name="This session", exact=True)
-                if await session.is_enabled():
-                    await session.click()
+                await page.get_by_role("checkbox", name="Remember me").uncheck()
 
             await open_session()
             assert not fake.requests, "storage selection started provider work"
-            assert set(server.chatgpt.accounts) <= {"file", "session"}, "storage selection initialized secure mode"
+            assert await page.evaluate("chatDraft.mode") == "session"
             sign_in = page.locator("#chatgpt-sign-in")
             status = page.locator("#chatgpt-status")
 
@@ -166,10 +164,13 @@ async def check(browser, scenario):
             second = await authorize()
             if timed:
                 await expect(status).to_contain_text("Checking token time")
-                await expect(page.locator("#chatgpt-secure")).to_be_disabled()
+                await expect(page.locator("#chatgpt-remember")).to_be_disabled()
                 await expect(page.locator("#chatgpt-clock")).to_contain_text("behind the sign-in service")
                 await expect(status).to_contain_text("Token time rechecked", timeout=10000)
             await expect(page.locator("#chatgpt-model")).to_have_value("gpt-test", timeout=10000)
+            await expect(page.locator("#chatgpt-profile option:checked")).to_have_text("person@example.test")
+            await expect(page.locator("#chatgpt-profile-row")).to_be_hidden()
+            await expect(page.locator("#chatgpt-retry-storage")).to_be_hidden()
             exchanges = [r["form"] for r in fake.requests if r["path"] == "/api/accounts/oauth/token"]
             assert len(navigations) == len(exchanges) == 2, "duplicate authorization"
             assert exchanges[0]["client_id"] == exchanges[1]["client_id"], "registration changed"
@@ -213,8 +214,8 @@ async def check(browser, scenario):
                 await context.route(models_url, delay_catalog, times=1)
                 await page.locator("#load-models").click()
                 await asyncio.wait_for(held_catalog.wait(), 6)
-                await page.locator("#chatgpt-secure").click()
-                await expect(page.locator("#chatgpt-storage")).to_contain_text("Saved connection uses This session")
+                await page.locator("#chatgpt-remember").click()
+                await expect(page.locator("#chatgpt-storage")).to_contain_text("for this session only")
                 release_catalog.set()
                 await asyncio.wait_for(delivered_catalog.wait(), 6)
                 await expect(page.locator("#chatgpt-model")).to_have_value("")
@@ -296,8 +297,8 @@ async def check_saved_storage_failure(browser, override):
             await page.goto(server.url)
             await page.locator("#open-settings").click()
             status = page.locator("#chatgpt-status")
-            error = page.locator("#chatgpt-secure-availability") if override else status
-            await expect(page.locator("#chatgpt-secure")).to_have_attribute("aria-pressed", "true")
+            error = status
+            await expect(page.locator("#chatgpt-remember")).to_be_checked()
             await expect(error).to_contain_text("secure_storage_unavailable")
             await expect(page.locator("#chatgpt-retry-storage")).to_be_visible()
             await page.locator("#chatgpt-retry-storage").click()
@@ -327,11 +328,11 @@ async def check_saved_storage_failure(browser, override):
             await context.route(f"http://{origin}/api/chatgpt/secure-availability", delayed_retry, times=1)
             await page.locator("#chatgpt-retry-storage").click()
             await asyncio.wait_for(started.wait(), 6)
-            await page.locator("#chatgpt-session").click()
+            await page.locator("#chatgpt-remember").uncheck()
             release.set()
             await asyncio.wait_for(delivered.wait(), 6)
-            await expect(page.locator("#chatgpt-secure")).to_be_enabled()
-            await expect(page.locator("#chatgpt-session")).to_have_attribute("aria-pressed", "true")
+            await expect(page.locator("#chatgpt-remember")).to_be_enabled()
+            await expect(page.locator("#chatgpt-remember")).not_to_be_checked()
             await expect(page.locator("#chatgpt-sign-in")).to_be_visible()
             assert server.chatgpt.accounts["secure"] is secure and "session" in server.chatgpt.accounts
             assert (state_dir / "connection.json").read_bytes() == preference
@@ -377,27 +378,27 @@ async def check_secure_availability(browser):
                 await page.locator("#open-settings").click()
                 await page.locator("#kind").select_option("chatgpt_plan")
 
-            secure = page.get_by_role("button", name="Remember me (Linux Secret Service required)")
-            status = page.locator("#chatgpt-secure-availability")
+            remember = page.get_by_role("checkbox", name="Remember me")
+            details = page.locator("#chatgpt-storage-details")
             await open_picker()
             await asyncio.wait_for(started.wait(), 6)
-            await expect(secure).to_be_disabled()
-            await expect(status).to_contain_text("Checking")
-            await expect(page.locator("#chatgpt-session")).to_be_enabled()
-            await expect(page.locator("#chatgpt-sign-in")).to_be_enabled()
+            await expect(remember).to_be_checked()
+            await expect(page.locator("#chatgpt-sign-in")).to_be_hidden()
             await page.keyboard.press("Escape")
             await open_picker()
-            await expect(status).to_contain_text("collection_locked")
+            await expect(details).to_contain_text("unencrypted file")
             release.set()
             await asyncio.wait_for(delivered.wait(), 6)
-            await expect(status).to_contain_text("collection_locked")
-            await expect(secure).to_be_disabled()
-            keyring.locked = False
-            await page.locator("#chatgpt-retry-storage").click()
-            await expect(secure).to_be_enabled()
-            await expect(status).to_have_text("Linux Secret Service is available.")
-            await expect(page.locator("#chatgpt-file")).to_have_attribute("aria-pressed", "true")
+            await expect(page.locator("#chatgpt-sign-in")).to_be_enabled()
+            await expect(page.locator("#chatgpt-retry-storage")).to_be_hidden()
+            assert await page.evaluate("chatDraft.mode") == "file"
             assert "secure" not in server.chatgpt.accounts and not keyring.calls
+            keyring.locked = False
+            await page.keyboard.press("Escape")
+            await open_picker()
+            await expect(details).to_contain_text("system keyring")
+            await expect(page.locator("#chatgpt-sign-in")).to_be_enabled()
+            assert await page.evaluate("chatDraft.mode") == "secure"
             await context.close()
         finally:
             release.set()
@@ -418,6 +419,7 @@ async def check_api_driven_options(browser):
             await context.route(lambda url: not url.startswith(origin + "/"), lambda route: route.abort())
             selected = []
             permitted = ["choose_storage"]
+            profiles = [{"id": "fixture", "label": "Fixture"}]
 
             async def state_options(route):
                 reply = await route.fetch()
@@ -426,7 +428,7 @@ async def check_api_driven_options(browser):
                     "id": "fixture-option", "label": "Fixture storage", "persistent": True,
                     "recommended": False, "available": True, "disclosure": "Synthetic only",
                 })
-                data["chatgpt_initial_storage"] = None
+                data["chatgpt_draft_override"] = "fixture-option"
                 await route.fulfill(response=reply, json=data)
 
             async def status(route):
@@ -435,7 +437,7 @@ async def check_api_driven_options(browser):
                 actions = [action for action in permitted
                            if action != "save" or query.get("model_selected") == ["1"]]
                 await route.fulfill(json={
-                    "profiles": [{"id": "fixture", "label": "Fixture"}],
+                    "profiles": profiles,
                     "selected": {"id": "fixture", "credential_state": "ready"},
                     "guidance": {"actions": actions, "message": "Fixture status"},
                 })
@@ -449,15 +451,19 @@ async def check_api_driven_options(browser):
             await page.goto(server.url)
             await page.locator("#open-settings").click()
             await page.locator("#kind").select_option("chatgpt_plan")
-            await page.get_by_role("button", name="Fixture storage").click()
+            await page.locator("#chatgpt-remember").check()
             await expect(page.locator("#chatgpt-status")).to_have_text("Fixture status")
             assert selected == ["fixture-option"]
+            await expect(page.locator("#chatgpt-profile-row")).to_be_hidden()
             await expect(page.locator("#load-models")).to_be_disabled()
-            permitted[:] = ["choose_storage", "list_models", "save", "unrecognized_action"]
-            await page.locator("#chatgpt-session").click()
-            await page.get_by_role("button", name="Fixture storage").click()
+            profiles.append({"id": "second", "label": "Second"})
+            permitted[:] = ["choose_storage", "select_profile", "list_models", "save", "unrecognized_action"]
+            await page.locator("#chatgpt-remember").uncheck()
+            await page.locator("#chatgpt-remember").check()
             await expect(page.locator("#load-models")).to_be_enabled()
             await expect(page.locator("#chatgpt-model")).to_have_value("fixture-unfamiliar-model")
+            await expect(page.locator("#chatgpt-profile")).to_be_visible()
+            await expect(page.locator("#chatgpt-profile")).to_be_enabled()
             await expect(page.locator("#save")).to_be_enabled()
             await context.close()
         finally:
