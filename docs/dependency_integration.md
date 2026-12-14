@@ -35,7 +35,7 @@ python -m pip install "modelSpell[chatgpt] @ ${RELEASE_WHEEL_URL}#sha256=${SHA25
 allow-direct-references = true
 ```
 
-Use a release that includes the ChatGPT API introduced in the 0.4.2 code. Check the release notes for available versions and platform evidence. The extra installs authentication and storage dependencies. Standard API-key calls, including calls to GPT models using an OpenAI API key, use the base library. See the [installation notes](../README.md#install).
+Use a release that includes the ChatGPT API introduced in the 0.4.2 code. Check the release notes for available versions and platform evidence. The extra installs authentication and storage dependencies. Standard API-key calls, including calls to GPT models using an OpenAI API key, use the base library. See the [installation notes](api.md#installation-and-integration).
 
 ## Make a base library request
 
@@ -182,4 +182,4 @@ If an interrupted sign-in leaves an uncommitted credential for the same registra
 
 On sign-out, disable that account's active connection and call `accounts.sign_out(profile)`. Inspect `local_cleared`, `restart_safe`, and `remote_confirmed` separately. Retry incomplete local cleanup and show when remote revocation is unconfirmed. Close the manager at application shutdown. The library handles credential storage and renewal, while the app owns account choice, request context, and user actions. See `Handler._chatgpt_sign_out()` and `ChatGPTUI.close()` in [the UI server](../ui/server.py).
 
-The local developer UI shows one way to orchestrate the public API. It lives in the repository, and its HTTP routes and private helpers are specific to that UI. Use the [public Python API](../README.md#public-api) when integrating your own application.
+The local developer UI shows one way to orchestrate the public API. It lives in the repository, and its HTTP routes and private helpers are specific to that UI. Use the [public Python API](api.md#public-api) when integrating your own application.

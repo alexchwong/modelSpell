@@ -1,6 +1,6 @@
 # Developer guide
 
-This file is for repository maintenance. Library usage is documented in `README.md`; the
+This file is for repository maintenance. See [installation and UI startup](README.md) and the [Python API reference](docs/api.md); the
 behavioural contract is `docs/modelspell_v1_spec_v9.md`, with the 0.4.2 ChatGPT plan route specified by
 `docs/modelspell_0.4.2_chatgpt_plan_spec_v1.1.md` (which supersedes v9 only where it says so), with time recovery and storage selection specified by the [approved v3.1 amendment](https://github.com/alexchwong/modelSpell/blob/dd2f91ef50497b31a7916f5755a67e64f1d89986/docs/modelSpell_chatgpt_frictionless_auth_v3.1.md.txt). Agent operating rules are in
 `.clinerules`. Nothing in this guide, `.clinerules`, `tests/`, `ui/`, `scripts/`, `examples/`
@@ -55,7 +55,7 @@ subscription helper, not pytest. The extra installs dependencies; it does not si
 | `scripts/verify_provider_refactor.py`, `scripts/provider_live.py` | no | Optional specialized OpenRouter live diagnostics and report triage; not publication prerequisites. |
 | `examples/` | no | Basic LM Studio use, OpenRouter batch selection and the ChatGPT plan exercise (`chatgpt_plan.py`). |
 | `examples/chatgpt_session.py` | no | Minimal downstream session sign-in through the public API. |
-| `docs/` | no | Spec v9, the 0.4.2 ChatGPT plan spec v1.1, the OpenRouter provider refactor v6, superseded specs v6–v8 and design history. |
+| `docs/` | no | [API reference](docs/api.md), [integration guide](docs/dependency_integration.md), spec v9, the 0.4.2 ChatGPT plan spec v1.1, the OpenRouter provider refactor v6, superseded specs v6–v8 and design history. |
 | `.clinerules` | no | Agent operating rules; process detail lives in this guide. |
 | `.gitattributes` | no | Line-ending policy (`* text=auto eol=lf`). |
 | `.github/workflows/` | no | `tests.yml` (push, PR) and `release.yml` (push to `main`). |
@@ -244,14 +244,14 @@ probes on all routes, including provider forwarding and printed evidence. Run th
   availability, rate limiting or network, and changes nothing (re-run it).
 - A refused *supported* setting fails the test. Classify it before release as a route limitation
   (same refusal across models/providers, or documented: move the setting to "—" for that route),
-  a model or provider limitation (record it; the README lists it; the table does not change), or
+  a model or provider limitation (record it; the API reference lists it; the table does not change), or
   unrelated. Ranges change only on the evidence rule in spec v8 §6.8.2.
 - Retain records when useful for diagnosis. A backend that was
-  not available is recorded as skipped with the reason, and its README rows stay marked
+  not available is recorded as skipped with the reason, and its API reference rows stay marked
   unverified; never describe a skipped check, or one `openai_compat` server, as verification.
 
 Live checks record acceptance and refusal only, never model behaviour: sampled output is not
-reproducible, so no release, table or README claim is decided from it (spec v8 §17, M21-3).
+reproducible, so no release, table or API reference claim is decided from it (spec v8 §17, M21-3).
 
 **LM Studio probe (a diagnostic, not a test).** `tests/probe_lmstudio.py` sends one small set of
 requests per generation setting to LM Studio and prints what came back, with a plain summary and
@@ -378,7 +378,7 @@ return to the WSL2 loopback listener. Keep the listener local.
    ```
 
    To check a returning sign-in afterward, use `--auth-only --profile-id "$profile_id"` with separate
-   authorization. See the [sign-out notes](README.md#chatgpt-plan-optional).
+   authorization. See the [sign-out notes](docs/api.md#chatgpt-plan-optional).
    Record `local_cleared`, `restart_safe` and `remote_confirmed` separately and follow the
    helper's revocation instructions if remote confirmation is missing. Record renewal as not run
    unless its timing allowed it. Never delete the owner's normal credentials.
@@ -422,7 +422,7 @@ caps and timings are constants, so records compare across runs.
   and an *unknown cost* count: requests that were sent or may have been sent and reported no cost
   (every `Cancelled` with `sent=True`). Nothing is estimated; with any unknown-cost request the
   subtotal is labelled incomplete.
-- **Recording.** Retain a concise live result summary, with unavailable backends recorded as blocked and the reason. The README may say
+- **Recording.** Retain a concise live result summary, with unavailable backends recorded as blocked and the reason. The API reference may say
   a stage is "verified live" only if the check covering it passed in the recorded run.
 - Classifying a `fail` row (modelSpell defect, battery defect, backend limitation) is the
   implementer's job, not part of the routine run. A conclusive `fail` attributable to modelSpell or
@@ -549,7 +549,7 @@ The spec is the contract. A behaviour change updates, in the same change:
 
 1. `docs/modelspell_v1_spec_v9.md` (or a new spec version), including §14 if it deviates from NEL;
 2. the tests named in the spec for that behaviour;
-3. `README.md` where it documents the behaviour;
+3. `docs/api.md` where it documents the behaviour;
 4. `NEWS.md` under the next version;
 5. `docs/modelspell_design_history.md`, if the change records a design decision.
 
