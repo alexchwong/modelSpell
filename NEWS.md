@@ -2,6 +2,8 @@
 
 ## 0.4.2
 
+- Fresh ChatGPT logins default to file storage. Secure mode requires Linux Secret Service and refuses malformed credentials before renewal.
+
 - ChatGPT file storage remembers login without Secret Service. The developer UI restores the saved account and model.
 
 - Added optional ChatGPT subscription access, account-scoped credentials, in-page storage selection, and bounded rechecks for premature identity tokens.

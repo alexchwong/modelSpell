@@ -84,9 +84,9 @@ def test_new_and_returning_attempt_request_fields(chatgpt_fake, accounts, fake_k
 
 def test_host_id_persists_across_managers(chatgpt_fake, fake_keyring, tmp_path):
     from modelspell.chatgpt import ChatGPTAccounts
-    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "s") as one:
+    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "s", storage="secure") as one:
         host = one._host_id
-    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "s") as two:
+    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "s", storage="secure") as two:
         assert two._host_id == host
     with pytest.raises(ConfigError, match="belongs to application"):
         ChatGPTAccounts("otherApp", state_dir=tmp_path / "s")
@@ -334,7 +334,7 @@ def test_two_same_email_registrations_stay_separate(chatgpt_fake, accounts, fake
     assert info.value.reason == "identity_mismatch"
     assert _record(fake_keyring, accounts, a) == ra and accounts.status(a).credential_state == "ready"
 
-    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "other") as other:
+    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "other", storage="secure") as other:
         with pytest.raises(ConfigError, match="this ChatGPTAccounts manager"):
             other.status(a)
         with pytest.raises(ConfigError):
@@ -353,7 +353,7 @@ def test_secure_storage_refuses_unqualified_backends(chatgpt_fake, tmp_path, mon
     for backend in (None, keyring.backends.null.Keyring(), keyring.backends.fail.Keyring()):
         monkeypatch.setattr(chatgpt, "_open_secret_service", lambda b=backend: b)
         with pytest.raises(ChatGPTAuthError) as info:
-            ChatGPTAccounts("agentSpell", state_dir=tmp_path / "s")
+            ChatGPTAccounts("agentSpell", state_dir=tmp_path / "s", storage="secure")
         assert info.value.reason == "secure_storage_unavailable"
 
 
@@ -373,7 +373,7 @@ def test_session_mode_writes_no_secrets_and_forgets_on_restart(chatgpt_fake, fak
     F = _fakes()
     from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError
     state = tmp_path / "state"
-    with ChatGPTAccounts("agentSpell", state_dir=state) as secure:
+    with ChatGPTAccounts("agentSpell", state_dir=state, storage="secure") as secure:
         secure_profile = F.sign_in(chatgpt_fake, secure, sub="user-secure")
     calls = len(fake_keyring.calls)
     with ChatGPTAccounts("agentSpell", state_dir=state, storage="session") as session:
@@ -486,7 +486,7 @@ def test_process_contention_rotates_once(chatgpt_fake, tmp_path, monkeypatch):
     backend = F.FakeKeyring(str(store))
     F.install_keyring(monkeypatch, backend)
     state = tmp_path / "state"
-    with ChatGPTAccounts("agentSpell", state_dir=state) as accounts:
+    with ChatGPTAccounts("agentSpell", state_dir=state, storage="secure") as accounts:
         profile = F.sign_in(chatgpt_fake, accounts)
         key = next(k for k in backend.records() if k.endswith(profile.id))
         data = json.loads(store.read_text())
@@ -1293,7 +1293,7 @@ def test_cold_refresh_rejects_unusable_successor(chatgpt_fake, fake_keyring, tmp
     from modelspell.chatgpt import ChatGPTAccounts, ChatGPTAuthError, DISCOVERY_URL
 
     fake = chatgpt_fake
-    with ChatGPTAccounts("trial", state_dir=tmp_path) as accounts:
+    with ChatGPTAccounts("trial", state_dir=tmp_path, storage="secure") as accounts:
         p = _fakes().sign_in(fake, accounts)
         _expire(fake_keyring, accounts, p)
 
@@ -1311,7 +1311,7 @@ def test_cold_refresh_rejects_unusable_successor(chatgpt_fake, fake_keyring, tmp
         fake.id_overrides = {"iat": 4_000_000_000}
     monkeypatch.setattr(_plan, "_resolve_url", resolve)
     for _ in range(2):
-        with ChatGPTAccounts("trial", state_dir=tmp_path) as accounts:
+        with ChatGPTAccounts("trial", state_dir=tmp_path, storage="secure") as accounts:
             (profile,) = accounts.list_profiles()
             with pytest.raises(ChatGPTAuthError) as info:
                 list_models(Endpoint(kind="chatgpt_plan", profile=profile))
@@ -1324,6 +1324,7 @@ def test_cold_refresh_rejects_unusable_successor(chatgpt_fake, fake_keyring, tmp
 @pytest.mark.parametrize("failure,expected", [
     ("dependencies", "storage_dependencies_missing"), ("bus", "session_bus_unavailable"),
     ("service", "secret_service_unavailable"), ("ambiguous", "storage_unavailable"),
+    ("timeout", "storage_unavailable"),
 ])
 def test_secure_backend_probe_diagnostic(monkeypatch, tmp_path, failure, expected):
     from contextlib import contextmanager
@@ -1343,6 +1344,8 @@ def test_secure_backend_probe_diagnostic(monkeypatch, tmp_path, failure, expecte
     def connect(_):
         if failure == "bus":
             raise OSError("synthetic missing bus")
+        if failure == "timeout":
+            raise TimeoutError("synthetic bus timeout")
         yield object()
 
     def service(_):
@@ -1354,10 +1357,47 @@ def test_secure_backend_probe_diagnostic(monkeypatch, tmp_path, failure, expecte
     monkeypatch.setattr(chatgpt, "_secret_connection", connect)
     monkeypatch.setattr(secretstorage, "check_service_availability", service)
     with pytest.raises(chatgpt.ChatGPTAuthError) as info:
-        chatgpt.ChatGPTAccounts("trial", state_dir=tmp_path)
+        chatgpt.check_secure_storage()
+    assert (info.value.reason, info.value.diagnostic) == ("secure_storage_unavailable", expected)
+    assert not list(tmp_path.iterdir())
+    with pytest.raises(chatgpt.ChatGPTAuthError) as info:
+        chatgpt.ChatGPTAccounts("trial", state_dir=tmp_path, storage="secure")
     assert (info.value.reason, info.value.diagnostic) == ("secure_storage_unavailable", expected)
     with chatgpt.ChatGPTAccounts("trial", state_dir=tmp_path, storage="session") as accounts:
         assert not accounts.list_profiles()
+
+
+@pytest.mark.parametrize("collection", ["absent", "locked", "unlocked"])
+def test_secure_probe_requires_responding_default_collection(monkeypatch, collection):
+    from contextlib import contextmanager
+    from modelspell import chatgpt
+
+    _fakes()
+    import secretstorage
+
+    @contextmanager
+    def connect(_):
+        yield object()
+
+    class Collection:
+        def __init__(self, _):
+            if collection == "absent":
+                raise secretstorage.ItemNotFoundException("synthetic missing collection")
+
+        def is_locked(self):
+            return collection == "locked"
+
+    monkeypatch.setattr(chatgpt, "_secret_connection", connect)
+    monkeypatch.setattr(secretstorage, "check_service_availability", lambda _: True)
+    monkeypatch.setattr(secretstorage, "Collection", Collection)
+    if collection == "unlocked":
+        assert chatgpt.check_secure_storage() is None
+    else:
+        with pytest.raises(chatgpt.ChatGPTAuthError) as info:
+            chatgpt.check_secure_storage()
+        assert info.value.reason == "secure_storage_unavailable"
+        expected = "collection_locked" if collection == "locked" else "secret_service_unavailable"
+        assert info.value.diagnostic == expected
 
 
 @pytest.mark.parametrize("failure,expected", [

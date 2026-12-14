@@ -18,7 +18,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tests")]
 
 from chatgpt_fake import FakeKeyring, FakeOpenAI, install_keyring, sign_in, sse, text_events
-from ui.server import UIServer
+from modelspell.chatgpt import ChatGPTAccounts
+from ui.server import CHATGPT_APP, UIServer
 
 
 async def check(browser, scenario):
@@ -268,14 +269,19 @@ async def check_saved_storage_failure(browser, override):
         keyring = FakeKeyring()
         install_keyring(None, keyring)
         with patch.dict(os.environ, {"XDG_CONFIG_HOME": state}):
+            state_dir = Path(state) if override else Path(state) / "modelspell-ui"
+            with ChatGPTAccounts(CHATGPT_APP, state_dir=state_dir, storage="secure") as accounts:
+                profile = await asyncio.to_thread(sign_in, fake, accounts)
+                accounts.save_connection(profile, "gpt-test")
+            preference = (state_dir / "connection.json").read_bytes()
             server = UIServer(chatgpt_dir=state if override else None)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         context = None
         try:
             secure = server.chatgpt.account_manager("secure")
-            await asyncio.to_thread(sign_in, fake, secure)
-            keyring.fail_get = True
+            keyring.locked = override
+            keyring.fail_get = not override
             context = await browser.new_context(service_workers="block")
             origin = urlsplit(server.url).netloc
             unexpected = []
@@ -289,17 +295,18 @@ async def check_saved_storage_failure(browser, override):
             page.set_default_timeout(6000)
             await page.goto(server.url)
             await page.locator("#open-settings").click()
-            await page.locator("#kind").select_option("chatgpt_plan")
-            await page.locator("#chatgpt-secure").click()
             status = page.locator("#chatgpt-status")
-            await expect(status).to_contain_text("secure_storage_unavailable")
+            error = page.locator("#chatgpt-secure-availability") if override else status
+            await expect(page.locator("#chatgpt-secure")).to_have_attribute("aria-pressed", "true")
+            await expect(error).to_contain_text("secure_storage_unavailable")
             await expect(page.locator("#chatgpt-retry-storage")).to_be_visible()
             await page.locator("#chatgpt-retry-storage").click()
-            await expect(status).to_contain_text("secure_storage_unavailable")
-            await page.locator("#chatgpt-use-session").click()
+            await expect(error).to_contain_text("secure_storage_unavailable")
+            await page.locator("#chatgpt-session").click()
             await expect(page.locator("#chatgpt-session")).to_have_attribute("aria-pressed", "true")
             await expect(page.locator("#chatgpt-sign-in")).to_be_visible()
             assert server.chatgpt.accounts["secure"] is secure and "session" in server.chatgpt.accounts
+            assert (state_dir / "connection.json").read_bytes() == preference
             assert state not in await status.text_content(), "private state directory displayed"
             assert not any(req["path"].startswith("/v1/") for req in fake.requests), "unexpected plan dispatch"
             assert not unexpected, "unexpected browser destination"
@@ -310,6 +317,65 @@ async def check_saved_storage_failure(browser, override):
             server.server_close()
             thread.join(timeout=5)
             fake.close()
+
+
+async def check_secure_availability(browser):
+    with TemporaryDirectory() as state:
+        keyring = FakeKeyring()
+        install_keyring(None, keyring)
+        keyring.locked = True
+        server = UIServer(chatgpt_dir=state)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        release = asyncio.Event()
+        try:
+            context = await browser.new_context(service_workers="block")
+            origin = f"http://{urlsplit(server.url).netloc}"
+            await context.route(lambda url: not url.startswith(origin + "/"), lambda route: route.abort())
+            started, delivered = asyncio.Event(), asyncio.Event()
+
+            async def old_probe(route):
+                started.set()
+                await asyncio.wait_for(release.wait(), 12)
+                await route.fulfill(json={"available": True})
+                delivered.set()
+
+            await context.route(origin + "/api/chatgpt/secure-availability", old_probe, times=1)
+            page = await context.new_page()
+            page.set_default_timeout(6000)
+            await page.goto(server.url)
+
+            async def open_picker():
+                await page.locator("#open-settings").click()
+                await page.locator("#kind").select_option("chatgpt_plan")
+
+            secure = page.get_by_role("button", name="Remember me (Linux Secret Service required)")
+            status = page.locator("#chatgpt-secure-availability")
+            await open_picker()
+            await asyncio.wait_for(started.wait(), 6)
+            await expect(secure).to_be_disabled()
+            await expect(status).to_contain_text("Checking")
+            await expect(page.locator("#chatgpt-session")).to_be_enabled()
+            await expect(page.locator("#chatgpt-sign-in")).to_be_enabled()
+            await page.keyboard.press("Escape")
+            await open_picker()
+            await expect(status).to_contain_text("collection_locked")
+            release.set()
+            await asyncio.wait_for(delivered.wait(), 6)
+            await expect(status).to_contain_text("collection_locked")
+            await expect(secure).to_be_disabled()
+            keyring.locked = False
+            await page.locator("#chatgpt-retry-storage").click()
+            await expect(secure).to_be_enabled()
+            await expect(status).to_have_text("Linux Secret Service is available.")
+            await expect(page.locator("#chatgpt-file")).to_have_attribute("aria-pressed", "true")
+            assert "secure" not in server.chatgpt.accounts and not keyring.calls
+            await context.close()
+        finally:
+            release.set()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 async def check_api_driven_options(browser):
@@ -391,6 +457,8 @@ async def main(chromium):
             for override in (False, True):
                 await check_saved_storage_failure(browser, override)
             print("PASS ChatGPT browser saved storage recovery", flush=True)
+            await check_secure_availability(browser)
+            print("PASS ChatGPT browser secure availability and retry", flush=True)
             await check_api_driven_options(browser)
             print("PASS ChatGPT browser API-driven controls", flush=True)
         finally:

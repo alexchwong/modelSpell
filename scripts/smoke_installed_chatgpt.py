@@ -53,7 +53,7 @@ def smoke_without_vault():
             for mode in ("session", "file"):
                 state = Path(scratch) / mode
                 starting_refreshes = fake.refresh_count
-                with chatgpt.ChatGPTAccounts(app, state_dir=state, storage=mode) as accounts:
+                with chatgpt.ChatGPTAccounts(app, state_dir=state, storage=None if mode == "file" else mode) as accounts:
                     profile = fakes.sign_in(fake, accounts)
                     endpoint = modelspell.Endpoint(kind="chatgpt_plan", profile=profile)
                     assert modelspell.list_models(endpoint)[0].id == "gpt-test"
@@ -103,10 +103,11 @@ def smoke_without_vault():
             before = len(fake.requests)
             run_example("chatgpt_session.py", [str(Path(scratch) / "example"), "--new"])
             trial = Path(scratch) / "trial"
-            options = ["--state-dir", str(trial), "--storage", "file"]
+            options = ["--state-dir", str(trial)]
             report = run_example("chatgpt_plan.py", [*options, "--auth-only"])
             summary = json.loads(report.splitlines()[-1])
             assert summary["outcome"] == "passed" and summary["time_recheck"] == "not_run"
+            assert summary["storage"] == "file"
             assert not any(request["path"].startswith("/v1/") for request in fake.requests[before:])
 
             def reject_browser(*args, **kwargs):
@@ -115,6 +116,9 @@ def smoke_without_vault():
             webbrowser.open = reject_browser
             with chatgpt.ChatGPTAccounts("modelSpell trial", state_dir=trial, storage="file") as accounts:
                 (saved,) = accounts.list_profiles()
+                broken = trial / "modelspell-chatgpt" / "registrations" / f"prof_{'f' * 32}.json"
+                broken.touch(mode=0o600)
+                broken.write_text("{")
             before = len(fake.requests)
             report = run_example("chatgpt_plan.py", [*options, "--verify-saved", "--profile-id", saved.id])
             assert json.loads(report.splitlines()[-1])["outcome"] == "passed"
@@ -134,7 +138,7 @@ fakes.install_keyring(None, fakes.FakeKeyring())
 tools = [modelspell.ToolDefinition("read_evidence", "Read one evidence label.", {
     "type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]})]
 try:
-    with tempfile.TemporaryDirectory() as state, chatgpt.ChatGPTAccounts("smoke", state_dir=state) as accounts:
+    with tempfile.TemporaryDirectory() as state, chatgpt.ChatGPTAccounts("smoke", state_dir=state, storage="secure") as accounts:
         fake.id_overrides = {"nonce": None}
         try:
             fakes.sign_in(fake, accounts)

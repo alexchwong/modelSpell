@@ -74,6 +74,32 @@ def test_auth_only_browser_refusal_cancels(trial, chatgpt_fake, monkeypatch):
     assert "https://" not in out and not chatgpt_fake.requests
 
 
+def test_fresh_trial_discloses_file_before_browser_and_requires_mode_after_cancel(
+    trial, chatgpt_fake, fake_keyring, monkeypatch, capsys,
+):
+    _, state, run = trial
+
+    def decline(_):
+        assert "unencrypted file" in capsys.readouterr().err
+        assert not fake_keyring.calls
+        return False
+
+    monkeypatch.setattr(webbrowser, "open", decline)
+    assert run("--auth-only")[0] == 3
+    assert state.exists()
+    code, records, out = run("--auth-only")
+    assert code == 3 and records[-1]["reason"] == "storage_choice_required"
+    assert "--storage file" in out and not chatgpt_fake.requests
+
+
+def test_cli_refuses_unavailable_secure_before_browser(trial, chatgpt_fake, fake_keyring):
+    _, state, run = trial
+    fake_keyring.locked = True
+    code, records, out = run("--auth-only", "--storage", "secure")
+    assert code == 3 and records[-1]["diagnostic"] == "collection_locked"
+    assert "Linux Secret Service" in out and not state.exists() and not chatgpt_fake.requests
+
+
 def test_exact_trial_profile_works_despite_unrelated_registration_damage(trial, chatgpt_fake, monkeypatch):
     from chatgpt_fake import sign_in
     from modelspell.chatgpt import ChatGPTAccounts, SignInAttempt
@@ -84,7 +110,7 @@ def test_exact_trial_profile_works_despite_unrelated_registration_damage(trial, 
         broken = state / "modelspell-chatgpt" / "registrations" / f"prof_{'f' * 32}.json"
         broken.write_text("{")
         broken.chmod(0o600)
-        args = ("--storage", "file", "--profile-id", profile.id)
+        args = ("--profile-id", profile.id)
         chatgpt_fake.requests.clear()
         assert run("--verify-saved", *args)[0] == 0
         assert [request["path"] for request in chatgpt_fake.requests] == ["/v1/models"]
@@ -231,7 +257,7 @@ def test_saved_opt_in_call_budget(trial, chatgpt_fake, fake_keyring, monkeypatch
 
     example, path, run = trial
     fake = chatgpt_fake
-    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+    with ChatGPTAccounts("modelSpell trial", state_dir=path, storage="secure") as accounts:
         p = sign_in(fake, accounts)
     fake.responses = [
         text_events(), call_events(arguments='{"item":"wrong"}' if fault == "tool" else '{"item":"item-007"}'),
@@ -307,7 +333,7 @@ def test_saved_refuses_catalog_problems(trial, chatgpt_fake, fake_keyring, catal
     from modelspell.chatgpt import ChatGPTAccounts
 
     _, path, run = trial
-    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+    with ChatGPTAccounts("modelSpell trial", state_dir=path, storage="secure") as accounts:
         profile = sign_in(chatgpt_fake, accounts)
     chatgpt_fake.catalog = catalog
     code, rows, _ = run("--verify-saved", "--profile-id", profile.id, "--model", "gpt-test", "--allow-inference")
@@ -323,7 +349,7 @@ def test_catalog_rejects_unsafe_slugs(trial, chatgpt_fake, fake_keyring, mode, s
     from modelspell.chatgpt import ChatGPTAccounts
 
     _, path, run = trial
-    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+    with ChatGPTAccounts("modelSpell trial", state_dir=path, storage="secure") as accounts:
         profile = sign_in(chatgpt_fake, accounts)
     bearer, = chatgpt_fake.access
     slug = {"bearer": bearer, "url": "https://example.invalid/private-sentinel", "whitespace": "  "}[slug_kind]
@@ -378,7 +404,7 @@ def test_saved_rejects_bad_times_without_dispatch(trial, chatgpt_fake, fake_keyr
 
     _, path, run = trial
     fake = chatgpt_fake
-    with ChatGPTAccounts("modelSpell trial", state_dir=path) as accounts:
+    with ChatGPTAccounts("modelSpell trial", state_dir=path, storage="secure") as accounts:
         profile = sign_in(fake, accounts)
     (key, stored), = fake_keyring.records().items()
     stored["expires_at"] = time.time() - 20

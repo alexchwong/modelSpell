@@ -259,7 +259,7 @@ def test_preflight_and_session_manager_without_optional_packages(tmp_path):
         except modelspell.ConfigError as exc:
             print("install-error", "modelSpell[chatgpt]" in str(exc))
         try:
-            ChatGPTAccounts("app", state_dir=os.path.abspath("state"))
+            ChatGPTAccounts("app", state_dir=os.path.abspath("state"), storage="secure")
         except ChatGPTAuthError as exc:
             print("secure", exc.reason)
         print("loaded", sorted(m for m in sys.modules if m.split(".")[0] in BLOCKED))

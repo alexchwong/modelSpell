@@ -20,7 +20,7 @@ import modelspell
 from modelspell import (CancelHandle, Cancelled, ConnectError, Endpoint, Message, ModelSpellError,
                         RequestTimeout, ToolDefinition, ToolOutput, complete, complete_with_tools, list_models)
 from modelspell.chatgpt import (ChatGPTAccounts, ChatGPTAuthError, ChatGPTRequestError, USAGE_SETTINGS_URL,
-                                account_guidance, storage_options)
+                                account_guidance, check_secure_storage, resolve_storage, storage_options)
 
 EVIDENCE = {"item-007": "blue", "item-008": "green"}  # synthetic, non-sensitive
 READ_EVIDENCE = ToolDefinition("read_evidence", "Read the recorded colour of one synthetic item.", {
@@ -135,10 +135,12 @@ STEPS = ("identity", "plan", "catalog", "plain", "tools", "stream", "stop")
 BLOCKED = frozenset({
     "secure_storage_unavailable", "file_storage_unavailable", "signed_out", "plan_permission_missing", "renewal_uncertain",
     "renewal_persist_failed", "renewal_temporarily_unavailable", "reauthorization_required",
-    "incomplete_sign_out", "session_busy", "consent_denied", "sign_in_cancelled", "sign_in_expired",
+    "storage_choice_required", "unknown_profile", "incomplete_sign_out", "session_busy", "consent_denied", "sign_in_cancelled", "sign_in_expired",
     "sign_in_timeout", "not_eligible", "temporarily_unavailable", "usage_limit", "rate_limited",
 })
 ACTIONS = {
+    "storage_choice_required": "Pass --storage file, --storage secure or --storage session.",
+    "persistent_storage_required": "Saved verification requires file or secure storage.",
     "state_directory_missing": "Use the original private state directory.",
     "select_profile": "Pass the intended registration with --profile-id.",
     "already_signed_in": "Use --verify-saved for an existing persistent login.",
@@ -216,17 +218,11 @@ def verify(args, mode, state_dir):
     outcome, reason, diagnostic = "passed", None, None
     attempt = None
     try:
-        if args.verify_saved and (not Path(state_dir).is_dir() or not any(Path(state_dir).iterdir())):
-            raise TrialOutcome("blocked", "state_directory_missing")
+        prepare_trial(args, mode, state_dir)
         with ChatGPTAccounts(APP_NAME, state_dir=state_dir, storage=args.storage) as accounts:
             profile = None
             if args.profile_id is not None:
-                try:
-                    profile = accounts.resolve_profile(args.profile_id)
-                except ChatGPTAuthError as exc:
-                    if exc.reason == "unknown_profile":
-                        raise TrialOutcome("blocked", "unknown_profile") from None
-                    raise
+                profile = accounts.resolve_profile(args.profile_id)
             if args.auth_only:
                 try:
                     if profile is None and accounts.list_profiles():
@@ -308,7 +304,9 @@ def main() -> int:
                          epilog="Without a mode flag, selecting a model runs the full legacy inference exercise.")
     parser.add_argument("--state-dir", required=True, action=Once, help="private trial directory")
     options = {option.id: option for option in storage_options()}
-    parser.add_argument("--storage", choices=tuple(options), action=Once, help="credential storage (default: secure)")
+    parser.add_argument("--storage", choices=tuple(options), action=Once,
+                        help="file for fresh state, recorded mode for an exact profile. Mixed or empty initialized "
+                             "state requires a choice. secure requires Linux Secret Service.")
     parser.add_argument("--profile-id", action=Once, help="select the intended existing registration")
     parser.add_argument("--model", action=Once, help="exact slug from the account catalog")
     parser.add_argument("--sign-out", action="store_true", help="sign out at the end of the legacy exercise")
@@ -317,10 +315,10 @@ def main() -> int:
     modes.add_argument("--verify-saved", action="store_true", help="check saved persistent login without a browser")
     parser.add_argument("--allow-inference", action="store_true", help="opt in to inference with --verify-saved and --model")
     args = parser.parse_args()
-    args.storage = args.storage or "secure"
     if (args.auth_only and (args.model is not None or args.sign_out or args.allow_inference)
             or args.allow_inference and not args.verify_saved
-            or args.verify_saved and (not args.profile_id or not options[args.storage].persistent or args.sign_out
+            or args.verify_saved and (not args.profile_id or (args.storage is not None and not options[args.storage].persistent)
+                                      or args.sign_out
                                       or args.allow_inference != (args.model is not None) or args.model == "")):
         parser.error("invalid mode options")
     for name in ("OPENAI_API_KEY", "OPENROUTER_API_KEY"):
@@ -328,21 +326,33 @@ def main() -> int:
             print(f"unset {name} first: this trial must not have an API-key billing path", file=sys.stderr)
             return 2
     mode = "auth_only" if args.auth_only else "verify_saved" if args.verify_saved else "legacy"
+    if mode != "legacy":
+        return verify(args, mode, os.path.abspath(os.path.expanduser(args.state_dir)))
+    return legacy(args)
+
+
+def prepare_trial(args, mode, state_dir):
+    if args.verify_saved and (not Path(state_dir).is_dir() or not any(Path(state_dir).iterdir())):
+        raise TrialOutcome("blocked", "state_directory_missing")
+    args.storage = resolve_storage(APP_NAME, state_dir=state_dir, storage=args.storage, profile_id=args.profile_id)
+    option = next(option for option in storage_options() if option.id == args.storage)
+    if args.verify_saved and not option.persistent:
+        raise TrialOutcome("blocked", "persistent_storage_required")
+    if args.storage == "secure":
+        check_secure_storage()
     record("environment", modelspell=modelspell.__version__, python=platform.python_version(),
            platform=sys.platform, storage=args.storage, mode=mode,
            action="sign_in" if args.auth_only else "catalog_and_inference" if args.allow_inference
            else "catalog" if args.verify_saved else "interactive_exercise")
-    if mode != "verify_saved" and options[args.storage].recommended:
-        print(options[args.storage].disclosure, file=sys.stderr, flush=True)
-    if mode != "legacy":
-        return verify(args, mode, os.path.abspath(os.path.expanduser(args.state_dir)))
-    return legacy(args)
+    if mode != "verify_saved" and option.recommended:
+        print(option.disclosure, file=sys.stderr, flush=True)
 
 
 def legacy(args):
     state_dir = os.path.abspath(os.path.expanduser(args.state_dir))
     attempt = None
     try:
+        prepare_trial(args, "legacy", state_dir)
         with ChatGPTAccounts(APP_NAME, state_dir=state_dir, storage=args.storage) as accounts:
             profile = choose_profile(accounts, args.profile_id)
             attempt = start_trial_sign_in(accounts, profile, reuse_signed_in=True)

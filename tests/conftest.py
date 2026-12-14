@@ -500,7 +500,7 @@ def fake_keyring(monkeypatch):
 @pytest.fixture
 def accounts(chatgpt_fake, fake_keyring, tmp_path):
     from modelspell.chatgpt import ChatGPTAccounts
-    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "state") as manager:
+    with ChatGPTAccounts("agentSpell", state_dir=tmp_path / "state", storage="secure") as manager:
         yield manager
 
 

@@ -87,6 +87,38 @@ def save(ui, profile, model="gpt-test", *, storage=None):
                                        "storage": storage or ui.chatgpt.initial_storage})
 
 
+def test_secure_probe_is_local_metadata_only_and_authorization_rechecks(chatgpt_fake, fake_keyring, tmp_path):
+    state = tmp_path / "ui"
+    path = "/api/chatgpt/secure-availability"
+    with running_ui(state, storage=None) as ui:
+        assert status_of(lambda: request(ui, path, token=False)) == 403
+        assert request(ui, path) == {"available": True}
+        assert not state.exists() and not fake_keyring.calls and not chatgpt_fake.requests
+        fake_keyring.locked = True
+        error = refuse(ui, path, None)
+        assert error["reason"] == "secure_storage_unavailable" and error["diagnostic"] == "collection_locked"
+        assert not state.exists()
+        status, headers, body = navigate(ui, uuid.uuid4().hex, storage="secure")
+        assert status >= 400 and "Location" not in headers and b"collection_locked" in body
+        assert not fake_keyring.calls and not chatgpt_fake.requests
+
+
+def test_saved_secure_outage_keeps_reference(chatgpt_fake, fake_keyring, tmp_path):
+    state = tmp_path / "ui"
+    with running_ui(state) as ui:
+        profile = browser_sign_in(ui, chatgpt_fake)
+        save(ui, profile)
+        preference = (state / "connection.json").read_bytes()
+    fake_keyring.locked = True
+    chatgpt_fake.requests.clear()
+    with running_ui(state, storage=None) as ui:
+        snapshot = request(ui, "/api/state")
+        assert snapshot["chatgpt_saved_storage"] == "secure" and snapshot["profile_id"] == profile
+        assert not snapshot["chatgpt_ready"]
+        assert refuse(ui, "/api/chatgpt/secure-availability", None)["diagnostic"] == "collection_locked"
+        assert (state / "connection.json").read_bytes() == preference and not chatgpt_fake.requests
+
+
 def refuse(ui, path, body, *, status=400):
     with pytest.raises(HTTPError) as info:
         request(ui, path, body)

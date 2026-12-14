@@ -62,24 +62,113 @@ def test_stale_handle_refuses_changed_registration_mode(chatgpt_fake, fake_keyri
     {"selection_since": True}, {"selection_since": 2}, {"scope": [chatgpt.PLAN_SCOPE, False]},
     {"refresh_token": {"unexpected": "value"}}, {"renewal_in_progress": "false"}, {"unusable": "false"},
 ])
-def test_malformed_file_record_refuses_before_renewal(chatgpt_fake, tmp_path, fields):
+@pytest.mark.parametrize("mode", ["file", "secure"])
+@pytest.mark.parametrize("due", [False, True])
+def test_malformed_record_refuses_before_use(chatgpt_fake, fake_keyring, tmp_path, fields, mode, due):
     from chatgpt_fake import sign_in
 
     state = tmp_path / "state"
-    with open_file(state) as accounts:
+    with chatgpt.ChatGPTAccounts(APP, state_dir=state, storage=mode) as accounts:
         profile = sign_in(chatgpt_fake, accounts)
+        saved = accounts.save_connection(profile, "gpt-test").reference
+        preference = state / "connection.json"
         path = secret_path(state, profile)
-        change_record(path, expires_at=1, **fields)
-        original = path.read_bytes()
+        registration = path.parent.parent / "registrations" / f"{profile.id}.json"
+        original = (registration.read_bytes(), preference.read_bytes())
+        changes = {"expires_at": 1, **fields} if due else fields
+        if mode == "file":
+            change_record(path, **changes)
+            read = path.read_bytes
+            reason = "file_storage_unavailable"
+        else:
+            (key, record), = fake_keyring.records().items()
+            fake_keyring.data[key] = json.dumps(dict(record, **changes))
+
+            def read():
+                return fake_keyring.data[key]
+
+            reason = "reauthorization_required"
+        malformed = read()
         chatgpt_fake.requests.clear()
+        fake_keyring.calls.clear()
         status = accounts.status(profile)
-        assert status.credential_state == "file_storage_unavailable"
+        assert status.credential_state == reason
         assert not (status.renewable or status.signed_in or status.plan_access_granted)
         with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
             modelspell.list_models(modelspell.Endpoint(kind="chatgpt_plan", profile=profile))
-        assert exc.value.reason == "file_storage_unavailable"
-        assert exc.value.diagnostic == "unreadable_record"
-        assert not chatgpt_fake.requests and path.read_bytes() == original
+        assert exc.value.reason == reason
+        if mode == "file":
+            assert exc.value.diagnostic == "unreadable_record"
+        with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+            accounts.restore_connection(saved)
+        assert exc.value.reason == reason
+        assert not chatgpt_fake.requests and read() == malformed
+        assert all(action == "get" for action, _ in fake_keyring.calls)
+        assert (registration.read_bytes(), preference.read_bytes()) == original
+
+
+def test_legacy_secure_rotation_and_malformed_record_recovery(chatgpt_fake, fake_keyring, tmp_path):
+    from chatgpt_fake import sign_in
+
+    with chatgpt.ChatGPTAccounts(APP, state_dir=tmp_path, storage="secure") as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+        saved = accounts.save_connection(profile, "gpt-test").reference
+        (key, record), = fake_keyring.records().items()
+        record.pop("selection_since")
+        fake_keyring.data[key] = json.dumps(dict(record, expires_at=1))
+        assert accounts.restore_connection(saved).profile == profile
+        endpoint = modelspell.Endpoint(kind="chatgpt_plan", profile=profile)
+        assert modelspell.list_models(endpoint)
+        assert chatgpt_fake.refresh_count == 1 and fake_keyring.records()[key]["version"] == 2
+
+        fake_keyring.data[key] = "{"
+        assert accounts.status(profile).credential_state == "reauthorization_required"
+        with pytest.raises(chatgpt.ChatGPTAuthError, match="reauthorized"):
+            modelspell.list_models(endpoint)
+        profile = sign_in(chatgpt_fake, accounts, profile=profile)
+        with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+            accounts.restore_connection(saved)
+        assert exc.value.reason == "connection_changed"
+
+        fake_keyring.data[key] = json.dumps(dict(fake_keyring.records()[key], refresh_token={"bad": "value"}))
+        chatgpt_fake.requests.clear()
+        result = accounts.sign_out(profile)
+        assert result.local_cleared and result.restart_safe and not result.remote_confirmed
+        assert key not in fake_keyring.data and not chatgpt_fake.requests
+
+
+def test_storage_resolution_without_a_vault(chatgpt_fake, fake_keyring, tmp_path, monkeypatch):
+    from chatgpt_fake import sign_in
+
+    state = tmp_path / "state"
+    assert chatgpt.resolve_storage(APP, state_dir=state) == "file" and not state.exists()
+    with chatgpt.ChatGPTAccounts(APP, state_dir=state):
+        pass
+    with pytest.raises(chatgpt.ChatGPTAuthError, match="Choose storage") as exc:
+        chatgpt.ChatGPTAccounts(APP, state_dir=state)
+    assert exc.value.reason == "storage_choice_required"
+    with open_file(state) as accounts:
+        file_profile = sign_in(chatgpt_fake, accounts)
+        accounts.save_connection(file_profile, "gpt-test")
+    assert chatgpt.resolve_storage(APP, state_dir=state) == "file"
+    with chatgpt.ChatGPTAccounts(APP, state_dir=state, storage="secure") as accounts:
+        secure_profile = sign_in(chatgpt_fake, accounts)
+    with chatgpt.ChatGPTAccounts(APP, state_dir=tmp_path / "session", storage="session") as accounts:
+        sign_in(chatgpt_fake, accounts)
+    with pytest.raises(chatgpt.ChatGPTAuthError, match="Choose storage"):
+        chatgpt.resolve_storage(APP, state_dir=tmp_path / "session")
+
+    monkeypatch.setattr(chatgpt, "_open_secret_service", lambda: pytest.fail("metadata resolution probed vault"))
+    with pytest.raises(chatgpt.ChatGPTAuthError, match="Choose storage"):
+        chatgpt.resolve_storage(APP, state_dir=state)
+    assert chatgpt.resolve_storage(APP, state_dir=state, profile_id=file_profile.id) == "file"
+    assert chatgpt.resolve_storage(APP, state_dir=state, profile_id=secure_profile.id) == "secure"
+    with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+        chatgpt.resolve_storage(APP, state_dir=state, profile_id=file_profile.id, storage="secure")
+    assert exc.value.reason == "unknown_profile"
+    with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+        chatgpt.resolve_storage(APP, state_dir=state, profile_id="prof_" + "f" * 32)
+    assert exc.value.reason == "unknown_profile"
 
 
 @pytest.mark.parametrize("fields", [

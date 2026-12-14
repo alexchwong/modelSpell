@@ -58,7 +58,9 @@ print(complete(endpoint, model_id, "Reply with a short greeting.").text)
 
 ### Own the account manager and choose a registration
 
-Give each app a stable, user-visible name and an absolute, private configuration directory dedicated to that app. The CLI uses `modelSpell trial` and the UI uses `modelSpell developer UI`. A downstream app supplies its own name, such as `agentSpell`. For a new registration the manager sends that name as a hint. OpenAI controls how it appears on the consent screen. Keep the established name when reopening a directory because ModelSpell verifies the directory's app binding. On Linux, the default `secure` storage requires a D-Bus user session, an available Secret Service and an unlocked collection. `storage_options()` recommends `file` for consumers offering choices. Show the plaintext and WSL2 disclosure before file sign-in. Keep `session` an explicit choice. It uses the same Python extra and needs no desktop keyring. Session credentials stay in memory and require sign-in after restart, even when registration metadata survives. Secure credentials can be reused after restart if the session is still usable. The recorded host evidence is in the [ChatGPT plan acceptance notes](../tests/fixtures/README.md#chatgpt-plan-042-11-dec-2026).
+Give each app a stable, user-visible name and an absolute, private configuration directory dedicated to that app. The CLI uses `modelSpell trial` and the UI uses `modelSpell developer UI`. For a new registration the manager sends the app name as a hint. OpenAI controls how it appears on the consent screen. Keep the established name when reopening a directory because modelSpell verifies its app binding.
+
+Fresh state defaults to `file`. Show the plaintext and WSL2 disclosure from `storage_options()` before file sign-in. Applications can specify `storage="secure"` to require a Linux D-Bus session, Secret Service and its unlocked collection. Use `check_secure_storage()` when presenting that choice and after the user retries. Keep the selected mode if the vault becomes unavailable. File and session operations need no vault. Session credentials stay in memory and require sign-in after restart, even when registration metadata survives.
 
 ```python
 from pathlib import Path
@@ -66,7 +68,7 @@ from pathlib import Path
 from modelspell.chatgpt import ChatGPTAccounts
 
 state_dir = Path.home() / ".config" / "my-app"
-# Choose "secure" for Remember me or "session" for This session.
+# Choose "secure" to require Linux Secret Service or "session" for process memory.
 storage = "session"
 accounts = ChatGPTAccounts("My App", state_dir=state_dir, storage=storage)
 profiles = {profile.id: profile for profile in accounts.list_profiles()}
@@ -74,7 +76,7 @@ profiles = {profile.id: profile for profile in accounts.list_profiles()}
 # Use accounts.close() at shutdown to clear session credentials.
 ```
 
-List registrations with `accounts.list_profiles()`. Use `accounts.resolve_profile(profile_id)` to open an exact ID independently of enumeration. Ask the user to choose if several registrations are listed and there is no usable remembered selection. A handle belongs to the manager that issued it. For the local UI's lazy setup and selection, see `ChatGPTUI.account_manager()` and `ChatGPTUI.status()` in [the UI server](../ui/server.py).
+List registrations with `accounts.list_profiles()`. When you have an exact ID, call `resolve_storage(app, state_dir=state_dir, profile_id=profile_id)` before opening a manager in the returned mode. Then call `accounts.resolve_profile(profile_id)`. This works independently of enumeration. Without an exact target, require an explicit mode when the directory has mixed modes, session-only history or initialization without registrations. A handle belongs to the manager that issued it. See the [UI server](../ui/server.py) for an example.
 
 ### Authorize in the browser
 

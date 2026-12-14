@@ -36,8 +36,8 @@ from urllib.parse import parse_qs, urlparse
 
 import modelspell
 from modelspell import CancelHandle, Cancelled, Endpoint, ModelSpellError
-from modelspell.chatgpt import (ChatGPTAccounts, ChatGPTAuthError, account_guidance, clear_connection,
-                                connection_info, storage_options)
+from modelspell.chatgpt import (ChatGPTAccounts, ChatGPTAuthError, account_guidance, check_secure_storage, clear_connection,
+                                connection_info, resolve_storage, storage_options)
 
 from . import owner_checks
 
@@ -398,6 +398,8 @@ class UIServer(ThreadingHTTPServer):
                 return
             revision = self.chatgpt.check_revision(reference.profile_id)
         try:
+            resolve_storage(CHATGPT_APP, state_dir=self.chatgpt.state_dir, storage=reference.storage,
+                            profile_id=reference.profile_id)
             connection = self.chatgpt.account_manager(reference.storage).restore_connection(reference)
         except (ModelSpellError, OSError) as exc:
             with self.lock:
@@ -543,6 +545,12 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, self.server.index, "text/html; charset=utf-8")
         if path == "/api/state":
             return self._send(200, self._state())
+        if path == "/api/chatgpt/secure-availability":
+            try:
+                check_secure_storage()
+            except ChatGPTAuthError as exc:
+                return self._chatgpt_error(exc)
+            return self._send(200, {"available": True})
         if path == "/api/chatgpt/status":
             query = parse_qs(urlparse(self.path).query, keep_blank_values=True)
             query.pop("t", None)

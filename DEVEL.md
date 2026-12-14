@@ -318,13 +318,15 @@ return to the WSL2 loopback listener. Keep the listener local.
 
    Check `L01_status` for `signed_in: true` and `plan_access_granted: true`. If the attempt
    failed after registration, select the printed local ID and retry with `--auth-only --profile-id ID`
-   in that app, directory and storage mode. Follow the fixed diagnostic. If secure storage is blocked,
+   in the same app and directory. This uses the profile's recorded mode. Fresh trials default to file.
+   If initialization left no registration, specify a mode on retry. Use `--storage secure` to test
+   Secret Service deliberately. If secure storage is blocked,
    install the extra in the active venv and check the Linux user bus, Secret Service and collection
    lock as indicated. Record any unresolved prerequisite. On a separate private Linux filesystem, use `--storage file` for persistent verification without Secret Service. For a session smoke test use
    `--storage session` and separate private state. Session credentials clear on exit. Registration
    metadata and remote consent may remain. Session mode cannot verify restart persistence.
 
-   Save the private ID from a successful secure sign-in and verify reuse in a separate process:
+   Save the private ID from a successful persistent sign-in and verify reuse in a separate process:
 
    ```bash
    read -r -p 'Local trial profile ID: ' profile_id
@@ -441,7 +443,7 @@ It prints a `http://127.0.0.1:<port>/?t=<token>` address and opens it. The serve
   applies, e.g. `OPENROUTER_API_KEY`);
 - always streams, and shows the full `Result` as JSON under the output.
 
-**ChatGPT subscription.** Install `.[dev,chatgpt]`, launch the UI and choose **ChatGPT subscription** in Model settings. State lives in `modelspell-ui` under absolute `XDG_CONFIG_HOME` or `~/.config`. Use `--chatgpt-state-dir` with an absolute private directory to isolate a trial. A fresh setup preselects **Remember me on this device** and displays the file disclosure before sign-in. The UI obtains storage descriptors and recovery actions from `modelspell.chatgpt`. `--chatgpt-storage file|secure|session` sets the draft mode. A valid saved binding still controls Send. Save remembers the account and model for file or secure mode. Saving a session connection or selecting another model source clears the previous preference. Restart uses local state and Send uses the exact restored model through `complete()`. See the [dependency guide](docs/dependency_integration.md#remembering-a-chatgpt-connection).
+**ChatGPT subscription.** Install `.[dev,chatgpt]`, launch the UI and choose **ChatGPT subscription** in Model settings. State lives in `modelspell-ui` under absolute `XDG_CONFIG_HOME` or `~/.config`. Use `--chatgpt-state-dir` with an absolute private directory to isolate a trial. A fresh setup preselects **Remember me on this device** and displays the file disclosure before sign-in. Opening the picker checks Linux Secret Service through the authenticated `/api/chatgpt/secure-availability` route. File and session remain usable during the check. **Retry storage** rechecks availability. `--chatgpt-storage file|secure|session` sets the draft mode. A valid saved binding still controls Send. Save remembers the account and model for file or secure mode. Saving a session connection or selecting another model source clears the previous preference. Restart uses local state and Send uses the exact restored model through `complete()`. See the [dependency guide](docs/dependency_integration.md#remembering-a-chatgpt-connection).
 
 **Model settings vs generation settings.** The *Model settings* dialog holds what identifies the
 model and how to reach it: model source, model ID, and the source's account or endpoint settings. These are

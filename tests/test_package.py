@@ -188,7 +188,13 @@ def test_k1_public_chatgpt_submodule():
                                "SignOutResult", "ChatGPTAuthError", "ChatGPTRequestError", "CREDENTIAL_STATES",
                                "USAGE_SETTINGS_URL", "StorageOption", "ConnectionRef", "ConnectionInfo",
                                "ChatGPTConnection", "AccountGuidance", "storage_options", "connection_info",
-                               "clear_connection", "account_guidance"]
+                               "clear_connection", "account_guidance", "resolve_storage", "check_secure_storage"]
+    import inspect
+    assert inspect.signature(chatgpt.ChatGPTAccounts).parameters["storage"].default is None
+    resolution = inspect.signature(chatgpt.resolve_storage).parameters
+    assert list(resolution) == ["app_name", "state_dir", "storage", "profile_id"]
+    assert resolution["storage"].default is resolution["profile_id"].default is None
+    assert not inspect.signature(chatgpt.check_secure_storage).parameters
     assert issubclass(chatgpt.ChatGPTAuthError, modelspell.AuthError)
     assert issubclass(chatgpt.ChatGPTRequestError, modelspell.BackendError)
     assert [f.name for f in dataclasses.fields(chatgpt.SignOutResult)] == [
