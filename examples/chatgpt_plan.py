@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import multiprocessing
 import os
 import platform
 import sys
@@ -20,7 +21,7 @@ import modelspell
 from modelspell import (CancelHandle, Cancelled, ConnectError, Endpoint, Message, ModelSpellError,
                         RequestTimeout, ToolDefinition, ToolOutput, complete, complete_with_tools, list_models)
 from modelspell.chatgpt import (ChatGPTAccounts, ChatGPTAuthError, ChatGPTRequestError, USAGE_SETTINGS_URL,
-                                account_guidance, check_secure_storage, resolve_storage, storage_options)
+                                account_guidance, check_secure_storage, connection_info, resolve_storage, storage_options)
 
 EVIDENCE = {"item-007": "blue", "item-008": "green"}  # synthetic, non-sensitive
 READ_EVIDENCE = ToolDefinition("read_evidence", "Read the recorded colour of one synthetic item.", {
@@ -287,6 +288,193 @@ def verify(args, mode, state_dir):
     return {"passed": 0, "failed": 1, "blocked": 3, "inconclusive": 3}[outcome]
 
 
+CHECKS = ("stream", "stop", "tools", "login_restart", "model_restart", "logout_restart",
+          "remote_revocation", "subscription_inference", "native_linux", "secure_storage")
+
+
+def representatives(entries):
+    # A product name is not a model capability. Preserve catalog order.
+    return list(dict.fromkeys(entry.id for entry in entries if entry.id.strip()))[:2]
+
+
+def exercise_models(endpoint, models, steps):
+    primary = models[0]
+    turns = []
+    for model in models:
+        streaming = model == primary
+        fragments = []
+        try:
+            result = complete(endpoint, model, "Say hello in five words.",
+                              on_text=fragments.append if streaming else None)
+            valid = result.finish_reason == "stop" and not result.truncated and bool(result.text.strip())
+            turns.append("passed" if valid else "failed")
+            if streaming:
+                steps["stream"] = "passed" if valid and any(t.strip() for t in fragments) else "failed"
+                record("L04_callbacks", fragments=len(fragments))
+        except EXPECTED_ERRORS as exc:
+            outcome, reason, _ = safe_error(exc)
+            record("error", model=model, reason=reason)
+            turns.append(outcome)
+            if streaming:
+                steps["stream"] = outcome
+    steps["subscription_inference"] = next(
+        (status for status in ("failed", "blocked", "inconclusive") if status in turns), "passed")
+    for name, exercise in (("stop", stop_exercise), ("tools", tool_round_trip)):
+        try:
+            evidence = exercise(endpoint, primary)
+            if name == "stop":
+                if evidence["stop"] == "completed_before_cancel":
+                    steps[name] = "inconclusive"
+                    continue
+                valid = evidence.get("sent") and evidence.get("partial_chars")
+            else:
+                valid = evidence.get("json_ok") and evidence.get("second_turn_clean")
+            steps[name] = "passed" if valid else "failed"
+        except EXPECTED_ERRORS as exc:
+            steps[name], reason, _ = safe_error(exc)
+            record("error", check=name, reason=reason)
+    return dict(zip(models, turns))
+
+
+def trial_phase(phase, directory, storage, state, pipe):
+    """Run in a fresh interpreter. Keep identifiers on the private parent pipe."""
+    steps = state["steps"]
+    active = {"login": "login_restart", "exercise": "login_restart", "logout": "logout_restart"}[phase]
+    try:
+        with ChatGPTAccounts(APP_NAME, state_dir=directory, storage=storage) as accounts:
+            if phase == "login":
+                # spawn redirects stdin to /dev/null. Restore only the original private
+                # terminal for the existing browser-launch fallback during login.
+                terminal = state.pop("terminal", None)
+                if terminal is not None:
+                    sys.stdin = os.fdopen(terminal.detach())
+                profile = finish_sign_in(start_trial_sign_in(accounts, choose_profile(accounts, None)))
+                state["id"] = profile.id
+                status = accounts.status(profile)
+                if not status.plan_access_granted or status.storage != storage:
+                    raise TrialOutcome("blocked", "plan_permission_missing")
+                active = "subscription_inference"
+                models = representatives(list_models(Endpoint(kind="chatgpt_plan", profile=profile)))
+                state["models"] = models
+                record("L02_catalog", selected=models)
+                if not models:
+                    raise TrialOutcome("blocked", "empty_catalog")
+                active = "model_restart"
+                saved = accounts.save_connection(profile, models[0])
+                if not saved.preference_updated:
+                    raise TrialOutcome("failed", "selection_not_saved")
+                state["reference"] = saved.reference
+                return
+
+            profile = accounts.resolve_profile(state["id"])
+            if phase == "logout":
+                status = accounts.status(profile)
+                clean = (state.get("cleared") and not status.signed_in and status.credential_state == "signed_out")
+                ref = connection_info(APP_NAME, state_dir=directory).saved
+                if ref:
+                    try:
+                        clean = clean and accounts.restore_connection(ref) is None
+                    except ChatGPTAuthError as exc:
+                        clean = clean and exc.reason == "signed_out"
+                steps[active] = "passed" if clean else "failed"
+                return
+
+            try:
+                status = accounts.status(profile)
+                if not status.signed_in or not status.plan_access_granted or status.storage != storage:
+                    raise TrialOutcome("failed", "login_not_restored")
+                steps[active] = "passed"
+                active = "model_restart"
+                if "reference" in state:
+                    try:
+                        restored = accounts.restore_connection(state["reference"])
+                        selected = state["models"][0]
+                        if not restored or restored.reference.model != selected:
+                            raise TrialOutcome("failed", "model_not_restored")
+                        profile = restored.profile
+                        steps[active] = "passed"
+                    except EXPECTED_ERRORS as exc:
+                        steps[active], reason, _ = safe_error(exc)
+                        record("error", check=active, reason=reason)
+                if state.get("models"):
+                    endpoint = Endpoint(kind="chatgpt_plan", profile=profile)
+                    state["results"] = exercise_models(endpoint, state["models"], steps)
+            finally:
+                try:
+                    result = accounts.sign_out(profile)
+                    state["cleared"] = result.local_cleared and result.restart_safe
+                    steps["remote_revocation"] = "passed" if result.remote_confirmed else "inconclusive"
+                    record("L05_sign_out", local_cleared=result.local_cleared, restart_safe=result.restart_safe,
+                           remote_confirmed=result.remote_confirmed)
+                except EXPECTED_ERRORS as exc:
+                    steps["remote_revocation"], reason, _ = safe_error(exc)
+                    record("error", check="sign_out", reason=reason)
+    except EXPECTED_ERRORS as exc:
+        steps[active], reason, diagnostic = safe_error(exc)
+        record("error", check=active, reason=reason, diagnostic=diagnostic)
+    finally:
+        pipe.send(state)
+        pipe.close()
+
+
+def run_phase(phase, directory, storage, state):
+    ctx = multiprocessing.get_context("spawn")
+    if phase == "login" and private_terminal():
+        from multiprocessing.reduction import DupFd
+        state = dict(state, terminal=DupFd(sys.stdin.fileno()))
+    reader, writer = ctx.Pipe(duplex=False)
+    with reader, writer:
+        child = ctx.Process(target=trial_phase, args=(phase, directory, storage, state, writer))
+        child.start()
+        writer.close()
+        try:
+            result = reader.recv()
+        finally:
+            child.join()
+        if child.exitcode:
+            raise TrialOutcome("failed", "child_failed")
+        return result
+
+
+def verify_all(args):
+    directory = Path(args.state_dir).expanduser().absolute()
+    state = {"steps": dict.fromkeys(CHECKS, "not_run")}
+    secure = args.storage == "secure"
+    native = sys.platform == "linux" and "microsoft" not in platform.release().lower() and not os.getenv("WSL_INTEROP")
+    try:
+        if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
+            raise TrialOutcome("blocked", "fresh_directory_required")
+        prepare_trial(args, "verify_all", str(directory))
+        for phase in ("login", "exercise", "logout"):
+            state = run_phase(phase, directory, args.storage, state)
+            if "id" not in state:
+                break
+    except EXPECTED_ERRORS as exc:
+        outcome, reason, diagnostic = safe_error(exc)
+        record("error", reason=reason, diagnostic=diagnostic)
+        state["steps"]["secure_storage" if secure else "login_restart"] = outcome
+    steps = state["steps"]
+
+    def aggregate(names):
+        values = [steps[name] for name in names]
+        return next((v for v in ("failed", "blocked", "inconclusive") if v in values),
+                    "blocked" if "not_run" in values else "passed")
+
+    if secure and steps["secure_storage"] == "not_run":
+        steps["secure_storage"] = aggregate(CHECKS[3:6])
+    outcome = aggregate(CHECKS[:8] + (("secure_storage",) if secure else ()))
+    if native:
+        steps["native_linux"] = outcome
+    for n, (name, value) in enumerate(steps.items(), 1):
+        print(f"R{n:<2} {name:<20} {value.upper()}", file=sys.stderr)
+    results = state.get("results", {})
+    additional = list(results.values())[1] if len(results) == 2 else "not_run"
+    print(f"    additional_model     {additional.upper()}", file=sys.stderr)
+    record("summary", mode="verify_all", storage=args.storage, outcome=outcome, steps=steps,
+           model_results=results, additional_model=additional)
+    return 0 if outcome == "passed" else 1 if outcome == "failed" else 3
+
+
 class TrialParser(argparse.ArgumentParser):
     def error(self, message):
         super().error("invalid or conflicting options; see --help")
@@ -309,14 +497,17 @@ def main() -> int:
                              "state requires a choice. secure requires Linux Secret Service.")
     parser.add_argument("--profile-id", action=Once, help="select the intended existing registration")
     parser.add_argument("--model", action=Once, help="exact slug from the account catalog")
-    parser.add_argument("--sign-out", action="store_true", help="sign out at the end of the legacy exercise")
+    parser.add_argument("--sign-out", action="store_true", help="sign out after legacy or --verify-all exercise")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--auth-only", action="store_true", help="sign in without catalog or inference")
     modes.add_argument("--verify-saved", action="store_true", help="check saved persistent login without a browser")
-    parser.add_argument("--allow-inference", action="store_true", help="opt in to inference with --verify-saved and --model")
+    modes.add_argument("--verify-all", action="store_true", help="fresh persistent trial with restart and logout checks")
+    parser.add_argument("--allow-inference", action="store_true", help="authorize verification inference")
     args = parser.parse_args()
     if (args.auth_only and (args.model is not None or args.sign_out or args.allow_inference)
-            or args.allow_inference and not args.verify_saved
+            or args.verify_all and (not args.sign_out or not args.allow_inference or args.storage not in ("file", "secure")
+                                    or args.profile_id is not None or args.model is not None)
+            or args.allow_inference and not (args.verify_saved or args.verify_all)
             or args.verify_saved and (not args.profile_id or (args.storage is not None and not options[args.storage].persistent)
                                       or args.sign_out
                                       or args.allow_inference != (args.model is not None) or args.model == "")):
@@ -325,6 +516,8 @@ def main() -> int:
         if os.environ.get(name):
             print(f"unset {name} first: this trial must not have an API-key billing path", file=sys.stderr)
             return 2
+    if args.verify_all:
+        return verify_all(args)
     mode = "auth_only" if args.auth_only else "verify_saved" if args.verify_saved else "legacy"
     if mode != "legacy":
         return verify(args, mode, os.path.abspath(os.path.expanduser(args.state_dir)))

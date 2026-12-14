@@ -298,6 +298,7 @@ its result. The receipt page and consent email only establish their respective s
 | `--auth-only` | Owner-operated login with secure or explicit session storage. No catalog or model call. |
 | `--verify-saved --profile-id ID` | File or secure credentials. Lists the catalog once, can renew when due, and never prompts or opens a browser. |
 | `--verify-saved --profile-id ID --model SLUG --allow-inference` | Adds up to five model calls using that exact listed slug. Authorize usage separately. |
+| `--verify-all --allow-inference --sign-out --storage file` | Fresh persistent trial, automatic selection, inference, restart checks and sign-out. |
 | Legacy invocation | Selecting a model runs the full inference exercise. `--sign-out` is available at the end. |
 
 The new modes end with a JSON `summary`. Exit 0 means all requested checks passed, 1 means a
@@ -307,6 +308,27 @@ interactive terminal. Keep them and any fallback authorization URL out of shared
 browser launcher fails, the helper offers to show the URL only in a private terminal on explicit
 request. Copy it into a browser on the same machine. On WSL2, verify the Windows browser can
 return to the WSL2 loopback listener. Keep the listener local.
+
+For unattended verification after one manual browser login, use a new private directory:
+
+```bash
+unset OPENAI_API_KEY OPENROUTER_API_KEY
+.venv/bin/python examples/chatgpt_plan.py --state-dir "$(mktemp -d)" \
+    --storage file --verify-all --allow-inference --sign-out
+```
+
+Three fresh processes sign in and save the selection, restore and exercise it, then verify
+sign-out. This uses plan allowance (normally four or five inference requests). The terminal and JSON
+summary cover streaming, Stop, tool continuation, login/model restoration, logout persistence,
+remote revocation and subscription inference. R8 (`subscription_inference`) exercises the first
+one or two distinct catalog IDs, without inferring product access from their names. One valid
+completion suffices when only one ID is available. An empty catalog is blocked. The summary
+reports `model_results` by ID and `additional_model` separately (`not_run` if absent). An
+attempted second call that fails or is blocked still affects R8. Unconfirmed remote revocation
+is inconclusive. R9 requires a separate run on native Linux when using WSL2. For R10
+repeat with `--storage secure` and an unlocked Secret Service; no file fallback. Unselected
+platform/storage checks are `not_run`, not passes. Keep the trial directory for recovery if
+cleanup fails. The following manual steps remain available for individual checks.
 
 1. **L01 — Sign in and grant access.** With authorization for a new registration, run:
 
@@ -337,19 +359,17 @@ return to the WSL2 loopback listener. Keep the listener local.
    `--model "$model" --allow-inference` to that command. Check the summary for each step. The
    legacy commands below still support interactive selection and the original L02–L05 records.
 
-2. **L02 — Select Codex and verify a plain turn.** For the legacy exercise run
+2. **L02 — Select a listed model and verify a plain turn.** For the legacy exercise run
    `python examples/chatgpt_plan.py --state-dir "$trial_dir" --profile-id "$profile_id"`.
-   At `Choose a listed model slug:`, paste an exact
-   Codex ID from `L02_catalog` if present. You can also pass a known catalog ID with `--model`;
-   the helper checks it against the current catalog before sending a prompt. No Codex ID means
-   that part is blocked, not passed; choose another listed model to continue the other checks.
+   At `Choose a listed model slug:`, paste an exact ID from `L02_catalog`. You can also pass
+   a known ID with `--model`; the helper checks it against the current catalog before inference.
    For a usable greeting, check `L02_plain` for nonzero
    `text_chars`; the helper reports length, not the reply. A catalog entry alone is not a pass.
 3. **L03–L04 — Check tools, streaming and Stop.** `L03_tool` must show `json_ok: true` and
    `second_turn_clean: true` for the synthetic `read_evidence` round trip. Check `L04_callbacks`
    for nonzero `fragments` and `L04_stop` for `stop: "cancelled"`. A skipped tool call or
    `completed_before_cancel` does not verify that check. Inspect the records, not just the exit code.
-4. **L05 — Restart, try GPT, and sign out.** In the same shell, with the same directory, launch
+4. **L05 — Restart, check inference, and sign out.** In the same shell, with the same directory, launch
    a new process using the private profile ID printed in step 1:
 
    ```bash
@@ -357,9 +377,9 @@ return to the WSL2 loopback listener. Keep the listener local.
    python examples/chatgpt_plan.py --state-dir "$trial_dir" --profile-id "$profile_id" --sign-out
    ```
 
-   Verify the signed-in secure profile is reused **without** a browser sign-in. Choose a listed
-   GPT model this time and check `L02_plain` again. If none is listed, record that model test as
-   blocked and use an available model for the sign-out exercise. The helper reaches sign-out only
+   Verify the signed-in profile is reused **without** a browser sign-in. Choose a different
+   listed ID if available, otherwise reuse the original and record second-model coverage as
+   not run. Check `L02_plain` again. The helper reaches sign-out only
    after the inference exercises finish; do not infer cleanup if `L05_sign_out` is missing.
    To clean up without inference, use the matching mode and run this in the same private shell
    after authorizing sign-out for the selected secure registration:
@@ -609,6 +629,20 @@ not additional publication requirements. Test routing functionality within offli
 `scripts/verify_provider_refactor.py` remains an optional specialized live diagnostic harness.
 Its historical named gate and triage reports are not required by the release workflow.
 Do not fabricate reports to represent live tests performed outside that harness.
+
+#### Owner-confirmed live acceptance — 0.4.2
+
+**December 14, 2026 — WSL2, file storage, ChatGPT subscription.** After manual browser
+sign-in, the owner ran `--verify-all` through the public API. Discovery and inference succeeded
+with `gpt-6.3-astra`. R1–R7 passed: streaming, cancellation, tool continuation, login and model
+restoration after restart, persistent logout and API-confirmed remote revocation.
+
+The original summary was **blocked** (7 passed, 1 blocked, 2 not run). R8 (`both_families`)
+required a separate ID containing `codex`. [GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/)
+is available in both ChatGPT and Codex; the ID alone cannot establish product coverage.
+The observed completion satisfies revised R8 without a rerun. No second distinct model was
+verified. Native Linux (R9) and secure storage (R10) were not run. No functionality failure
+was observed. Reuse this evidence only for the same shipped library payload.
 
 ### PR-based release
 

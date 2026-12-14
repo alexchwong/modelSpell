@@ -37,6 +37,10 @@ def trial(monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("args", [
+    ["--verify-all", "--storage", "file", "--sign-out"],
+    ["--verify-all", "--storage", "file", "--allow-inference"],
+    ["--verify-all", "--storage", "session", "--allow-inference", "--sign-out"],
+    ["--verify-all", "--storage", "file", "--allow-inference", "--sign-out", "--profile-id", "x"],
     ["--auth-only", "--verify-saved"], ["--auth-only", "--model", "private-sentinel"],
     ["--auth-only", "--sign-out"], ["--allow-inference"], ["--verify-saved"],
     ["--verify-saved", "--profile-id", "x", "--storage", "session"],
@@ -477,3 +481,94 @@ def test_trial_requires_cleanup_before_reauthorization(trial, chatgpt_fake, monk
         code, rows, _ = run("--storage", "file", "--profile-id", profile.id, *flags)
         assert (code, rows[-1]["reason"]) == (expected, "incomplete_sign_out")
     assert not chatgpt_fake.requests
+
+
+ALL = ("--verify-all", "--allow-inference", "--sign-out", "--storage")
+
+
+def test_all_preflight(trial, chatgpt_fake, fake_keyring):
+    _, path, run = trial
+    fake_keyring.locked = True
+    code, rows, _ = run(*ALL, "secure")
+    assert code == 3 and rows[-1]["steps"]["secure_storage"] == "blocked"
+    path.mkdir()
+    (path / "existing").touch()
+    assert run(*ALL, "file")[0] == 3
+    assert not chatgpt_fake.requests
+
+
+def _offline_phase(base, store, handoff, fault, phase, directory, storage, state, pipe):
+    from chatgpt_fake import FakeKeyring, install_keyring
+    from examples import chatgpt_plan as cli
+    from modelspell import _plan
+    from urllib.parse import urlsplit
+    _plan._resolve_url = lambda url: base + urlsplit(url).path
+    install_keyring(None, FakeKeyring(store))
+    def browser(url):
+        assert phase == 'login'
+        handoff.send(url)
+        return True
+    webbrowser.open = browser
+    if fault == "restore" and phase == "exercise":
+        cli.ChatGPTAccounts.restore_connection = lambda self, expected: None
+    cli.trial_phase(phase, directory, storage, state, pipe)
+
+
+@pytest.mark.parametrize('storage, fault', [('file', None), ('secure', None), ('file', 'single'),
+                                            ('file', 'empty'), ('file', 'second_invalid'),
+                                            ('file', 'revoke'), ('file', 'stream'), ('file', 'restore')])
+def test_all_restarts(trial, chatgpt_fake, monkeypatch, storage, fault):
+    from functools import partial
+    from chatgpt_fake import text_events, call_events
+    cli, path, run = trial
+    fake = chatgpt_fake
+    for key in list(os.environ):
+        if 'proxy' in key.lower():
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(cli, 'check_secure_storage', lambda: None)
+    from threading import Thread
+    from types import SimpleNamespace
+    reader, writer = cli.multiprocessing.Pipe(False)
+    def approve():
+        if reader.poll(8):
+            fake.browser(SimpleNamespace(authorization_url=reader.recv()))
+    Thread(target=approve, daemon=True).start()
+    monkeypatch.setattr(cli, 'trial_phase', partial(_offline_phase, fake.base, str(path.parent / 'store'), writer, fault))
+    fake.responses = [text_events('' if fault == 'stream' else 'Hello')]
+    if fault == 'empty':
+        fake.catalog['models'] = []
+    elif fault != 'single':
+        fake.catalog['models'].append(dict(fake.catalog['models'][0], slug='another-model'))
+        fake.responses.append(text_events('' if fault == 'second_invalid' else 'Hello', model='another-model'))
+    fake.responses += [text_events(), call_events(arguments='{"item":"item-007"}'),
+                       text_events('{"item":"item-007","colour":"blue"}')]
+    if fault == 'revoke':
+        fake.revoke_status = 500
+    code, rows, output = run(*ALL, storage)
+    steps = rows[-1]['steps']
+    assert steps['logout_restart'] == 'passed', output
+    results = rows[-1]['model_results']
+    if fault == 'empty':
+        assert code == 3 and steps['subscription_inference'] == 'blocked'
+        assert not results and not any(r['path'] == '/v1/responses' for r in fake.requests)
+        return
+    assert results['gpt-test'] == ('failed' if fault == 'stream' else 'passed')
+    if fault == 'single':
+        assert len(results) == 1 and rows[-1]['additional_model'] == 'not_run'
+    else:
+        assert results['another-model'] == rows[-1]['additional_model'] == (
+            'failed' if fault == 'second_invalid' else 'passed')
+    assert steps['login_restart'] == steps['tools'] == steps['stop'] == 'passed'
+    assert steps['model_restart'] == ('failed' if fault == 'restore' else 'passed')
+    assert steps['subscription_inference'] == ('failed' if fault in ('stream', 'second_invalid') else 'passed')
+    assert steps['remote_revocation'] == ('inconclusive' if fault == 'revoke' else 'passed')
+    assert steps['secure_storage'] == ('passed' if storage == 'secure' else 'not_run')
+    assert code == {None: 0, 'single': 0, 'stream': 1, 'restore': 1, 'second_invalid': 1}.get(fault, 3)
+    assert len(set(fake.revoked)) == 1
+
+
+def test_distinct_catalog_ids_in_order(trial):
+    from types import SimpleNamespace
+    cli, _, _ = trial
+    ids = ['astra', 'astra', 'other', 'third']
+    assert cli.representatives(SimpleNamespace(id=value) for value in ids) == ['astra', 'other']
