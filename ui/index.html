@@ -591,6 +591,7 @@ function enterConnectionSettings() {
 }
 
 async function checkSecureAvailability(retry = false) {
+  const draft = chatDraft;
   const probe = {pending: true};
   secureAvailability = probe;
   renderChatGPT(chatDraft);
@@ -604,9 +605,12 @@ async function checkSecureAvailability(retry = false) {
   }
   if (secureAvailability !== probe || !chatDraft || !viewingChatGPT(chatDraft)) return;
   probe.pending = false;
-  const draft = chatDraft;
-  renderChatGPT(draft);
-  if (probe.available && draft.mode === "secure" && !selectionLocked(draft)) {
+  renderChatGPT(chatDraft);
+  if (draft === chatDraft && draft.mode === "secure" && !selectionLocked(draft)) {
+    const savedId = state.chatgpt_saved_storage === "secure" ? state.profile_id : "";
+    const profileId = draft.account?.id || savedId;
+    // Local account status can still offer sign-out or cleanup while the vault is locked.
+    if (!probe.available && !profileId) return;
     if (retry && draft.reconcile === "failed") {
       reconcileChatGPTStatus(draft);
     } else {
@@ -614,7 +618,8 @@ async function checkSecureAvailability(retry = false) {
         draft.notice = "";
         draft.preserveNotice = false;
       }
-      loadChatGPTStatus(draft, draft.account?.id || (state.chatgpt_saved_storage === "secure" ? state.profile_id : ""));
+      loadChatGPTStatus(draft, profileId, {discover: probe.available && !retry});
+      if (retry && probe.available && savedId && profileId === savedId) refreshSavedState();
     }
   }
 }

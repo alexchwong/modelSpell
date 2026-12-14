@@ -137,6 +137,41 @@ def test_legacy_secure_rotation_and_malformed_record_recovery(chatgpt_fake, fake
         assert key not in fake_keyring.data and not chatgpt_fake.requests
 
 
+@pytest.mark.parametrize("change", ["remove", "sign_out", "repair", "retain"])
+def test_secure_reauthorization_after_corruption(chatgpt_fake, fake_keyring, tmp_path, monkeypatch, change):
+    from chatgpt_fake import sign_in
+
+    with chatgpt.ChatGPTAccounts(APP, state_dir=tmp_path, storage="secure") as accounts:
+        profile = sign_in(chatgpt_fake, accounts)
+        saved = accounts.save_connection(profile, "gpt-test").reference
+        (key, original), = fake_keyring.data.items()
+        fake_keyring.data[key] = (json.dumps(dict(json.loads(original), version="invalid"))
+                                  if change == "repair" else "{")
+        attempt = accounts.start_sign_in(profile=profile)
+        if change == "remove":
+            del fake_keyring.data[key]
+        elif change == "sign_out":
+            def fail_write(*args, **kwargs):
+                raise OSError("synthetic invalidation failure")
+
+            with chatgpt.ChatGPTAccounts(APP, state_dir=tmp_path, storage="secure") as other:
+                monkeypatch.setattr(other, "_write_meta", fail_write)
+                result = other.sign_out(other.resolve_profile(profile.id))
+                assert result.local_cleared and not result.restart_safe
+        elif change == "repair":
+            fake_keyring.data[key] = original
+        assert chatgpt_fake.browser(attempt)[0][0] == 200
+        if change in ("remove", "sign_out"):
+            with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+                attempt.wait(timeout=10)
+            assert exc.value.reason == "sign_in_finished" and key not in fake_keyring.data
+        else:
+            assert accounts.status(attempt.wait(timeout=10)).plan_access_granted
+            with pytest.raises(chatgpt.ChatGPTAuthError) as exc:
+                accounts.restore_connection(saved)
+            assert exc.value.reason == "connection_changed"
+
+
 def test_storage_resolution_without_a_vault(chatgpt_fake, fake_keyring, tmp_path, monkeypatch):
     from chatgpt_fake import sign_in
 

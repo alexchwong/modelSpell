@@ -1077,7 +1077,7 @@ class SignInAttempt:
     @classmethod
     def _make(cls, manager: "ChatGPTAccounts", profile_id: str | None, label: str, client_id: str,
               reconsent: bool, id_token_hint: str | None, *, baseline: tuple[int, int] = (0, 0),
-              had_persistent_record: bool = False,
+              had_persistent_record: bool = False, selection_since: int | None = None,
               was_fenced: bool = False) -> "SignInAttempt":
         _, WebApplicationClient = _deps()
         self = object.__new__(cls)
@@ -1085,6 +1085,7 @@ class SignInAttempt:
         self._new = profile_id is None
         self._baseline = baseline
         self._had_persistent_record = had_persistent_record
+        self._selection_since = selection_since
         self._was_fenced = was_fenced
         self._lock = threading.Lock()
         self._event = threading.Event()
@@ -1693,15 +1694,17 @@ class ChatGPTAccounts:
             except _LockTimeout:
                 raise _auth_error("the registration is busy in another process", "session_busy") from None
             hint = None
+            selection_since = None
             if (not fenced and record is not None and _valid_credential_record(record)
                     and record["generation"] == generation
                     and record.get("subject") == meta.get("subject") and record.get("client_id") == meta["client_id"]
                     and isinstance(record.get("id_token"), str)):
                 hint = record["id_token"]
+                selection_since = _selection_since(record)
             attempt = SignInAttempt._make(self, profile._id, meta["label"], meta["client_id"], reconsent, hint,
                                           baseline=(generation, meta["invalidated_through"]), was_fenced=fenced,
-                                          had_persistent_record=(self._store.persistent and record is not None
-                                                             and record.get("generation") == generation))
+                                          had_persistent_record=self._store.persistent and record is not None,
+                                          selection_since=selection_since)
         with self._lock:
             closed = self._closed
             if not closed:
@@ -2092,8 +2095,13 @@ class ChatGPTAccounts:
                 current_record = None
                 if attempt._had_persistent_record:
                     current_record = self._read_record(pid)
-                    if current_record is None or current_record.get("generation") != meta["generation"]:
+                    # A corrupt item still fences this attempt if another manager removes it.
+                    if current_record is None:
                         raise _auth_error("credentials were removed during sign-in", "sign_in_finished")
+                    observed = current_record.get("generation")
+                    if ((attempt._selection_since is not None or (type(observed) is int and observed > 0))
+                            and observed != meta["generation"]):
+                        raise _auth_error("credentials changed during sign-in", "sign_in_finished")
                 if meta.get("subject") not in (None, claims["sub"]):
                     raise _auth_error("the signed-in account differs from the selected registration",
                                       "identity_mismatch")
@@ -2108,12 +2116,13 @@ class ChatGPTAccounts:
                                           "registration first", "incomplete_sign_out")
                 generation = max(int(meta.get("generation") or 0), int(meta.get("invalidated_through") or 0)) + 1
                 since = generation
-                if (current_record and not fenced and not incomplete and not meta.get("pending_cleanup")
+                if (current_record and attempt._selection_since is not None
+                        and not fenced and not incomplete and not meta.get("pending_cleanup")
                         and meta["generation"] > meta["invalidated_through"]
                         and _valid_credential_record(current_record)
                         and current_record.get("subject") == meta.get("subject") == claims["sub"]
                         and current_record.get("client_id") == meta.get("client_id") == client_id):
-                    since = _selection_since(current_record) or generation
+                    since = max(attempt._selection_since, _selection_since(current_record))
                 record = {"schema": _SCHEMA, "generation": generation, "version": 1, "subject": claims["sub"],
                           "client_id": client_id, "access_token": tokens.access_token,
                           "refresh_token": tokens.refresh_token, "id_token": tokens.id_token,

@@ -302,7 +302,35 @@ async def check_saved_storage_failure(browser, override):
             await expect(page.locator("#chatgpt-retry-storage")).to_be_visible()
             await page.locator("#chatgpt-retry-storage").click()
             await expect(error).to_contain_text("secure_storage_unavailable")
+            if override:
+                await expect(page.locator("#chatgpt-sign-out")).to_be_enabled()
+                await expect(page.locator("#chatgpt-sign-out")).to_be_visible()
+                await expect(page.locator("#send")).to_be_disabled()
+                keyring.locked = False
+                await page.locator("#chatgpt-retry-storage").click()
+                await expect(page.locator("#send")).to_be_enabled()
+                await page.keyboard.press("Escape")
+                await expect(page.locator("#send")).to_be_enabled()
+                assert await page.evaluate("state.model") == "gpt-test"
+                assert (state_dir / "connection.json").read_bytes() == preference
+                assert not any(req["path"].startswith("/v1/") for req in fake.requests)
+                assert not unexpected
+                return
+            started, release, delivered = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+            async def delayed_retry(route):
+                started.set()
+                await asyncio.wait_for(release.wait(), 8)
+                await route.fulfill(json={"available": True})
+                delivered.set()
+
+            await context.route(f"http://{origin}/api/chatgpt/secure-availability", delayed_retry, times=1)
+            await page.locator("#chatgpt-retry-storage").click()
+            await asyncio.wait_for(started.wait(), 6)
             await page.locator("#chatgpt-session").click()
+            release.set()
+            await asyncio.wait_for(delivered.wait(), 6)
+            await expect(page.locator("#chatgpt-secure")).to_be_enabled()
             await expect(page.locator("#chatgpt-session")).to_have_attribute("aria-pressed", "true")
             await expect(page.locator("#chatgpt-sign-in")).to_be_visible()
             assert server.chatgpt.accounts["secure"] is secure and "session" in server.chatgpt.accounts

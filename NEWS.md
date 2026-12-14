@@ -2,6 +2,8 @@
 
 ## 0.4.2
 
+- ChatGPT reauthorization detects removed credentials, and retrying an unlocked vault restores the saved connection.
+
 - Fresh ChatGPT logins default to file storage. Secure mode requires Linux Secret Service and refuses malformed credentials before renewal.
 
 - ChatGPT file storage remembers login without Secret Service. The developer UI restores the saved account and model.
