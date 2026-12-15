@@ -161,6 +161,13 @@ class TrialOutcome(Exception):
 
 
 def safe_error(exc):
+    outcome, reason, diagnostic = _classify_error(exc)
+    if getattr(exc, "partial", None) is not None and not isinstance(exc, Cancelled):
+        outcome = "failed"
+    return outcome, reason, diagnostic
+
+
+def _classify_error(exc):
     if isinstance(exc, TrialOutcome):
         return exc.outcome, exc.reason, None
     if isinstance(exc, (ChatGPTAuthError, ChatGPTRequestError)):
@@ -278,8 +285,6 @@ def verify(args, mode, state_dir):
                     steps[active] = "passed"
     except EXPECTED_ERRORS as exc:
         outcome, reason, diagnostic = safe_error(exc)
-        if getattr(exc, "partial", None) is not None and not isinstance(exc, Cancelled):
-            outcome = "failed"
         steps[active] = outcome
         action_reason = "transport_unavailable" if isinstance(exc, (ConnectError, RequestTimeout)) else reason
         record("error", reason=reason, diagnostic=diagnostic, message=recovery_message(action_reason, diagnostic))
@@ -290,6 +295,7 @@ def verify(args, mode, state_dir):
 
 CHECKS = ("stream", "stop", "tools", "login_restart", "model_restart", "logout_restart",
           "remote_revocation", "subscription_inference", "native_linux", "secure_storage")
+PHASE_CHECK = {"login": "login_restart", "exercise": "login_restart", "logout": "logout_restart"}
 
 
 def representatives(entries):
@@ -339,7 +345,7 @@ def exercise_models(endpoint, models, steps):
 def trial_phase(phase, directory, storage, state, pipe):
     """Run in a fresh interpreter. Keep identifiers on the private parent pipe."""
     steps = state["steps"]
-    active = {"login": "login_restart", "exercise": "login_restart", "logout": "logout_restart"}[phase]
+    active = PHASE_CHECK[phase]
     try:
         with ChatGPTAccounts(APP_NAME, state_dir=directory, storage=storage) as accounts:
             if phase == "login":
@@ -440,19 +446,21 @@ def verify_all(args):
     directory = Path(args.state_dir).expanduser().absolute()
     state = {"steps": dict.fromkeys(CHECKS, "not_run")}
     secure = args.storage == "secure"
+    active = "secure_storage" if secure else "login_restart"
     native = sys.platform == "linux" and "microsoft" not in platform.release().lower() and not os.getenv("WSL_INTEROP")
     try:
         if directory.exists() and (not directory.is_dir() or any(directory.iterdir())):
             raise TrialOutcome("blocked", "fresh_directory_required")
         prepare_trial(args, "verify_all", str(directory))
         for phase in ("login", "exercise", "logout"):
+            active = PHASE_CHECK[phase]
             state = run_phase(phase, directory, args.storage, state)
             if "id" not in state:
                 break
     except EXPECTED_ERRORS as exc:
         outcome, reason, diagnostic = safe_error(exc)
         record("error", reason=reason, diagnostic=diagnostic)
-        state["steps"]["secure_storage" if secure else "login_restart"] = outcome
+        state["steps"][active] = outcome
     steps = state["steps"]
 
     def aggregate(names):

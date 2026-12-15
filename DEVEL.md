@@ -295,7 +295,7 @@ its result. The receipt page and consent email only establish their respective s
 
 | Mode | Permissions and outcome |
 | --- | --- |
-| `--auth-only` | Owner-operated login with secure or explicit session storage. No catalog or model call. |
+| `--auth-only` | Owner-operated login with file (fresh default), secure or session storage. No catalog or model call. |
 | `--verify-saved --profile-id ID` | File or secure credentials. Lists the catalog once, can renew when due, and never prompts or opens a browser. |
 | `--verify-saved --profile-id ID --model SLUG --allow-inference` | Adds up to five model calls using that exact listed slug. Authorize usage separately. |
 | `--verify-all --allow-inference --sign-out --storage file` | Fresh persistent trial, automatic selection, inference, restart checks and sign-out. |
@@ -541,8 +541,10 @@ Run `python -m pytest tests/test_ui.py tests/test_ui_chatgpt.py tests/test_chatg
 On Ubuntu Python 3.13 run the headless chooser, retry, stale-status, storage recovery and streaming checks
 with the dedicated test-only pin. Dependency installation may require system package privileges. The browser uses generated
 identities, matches the synthetic popup navigation, and drives the actual loopback callback.
-See the distinct [CLI walkthrough](#chatgpt-plan-live-acceptance-042-l01l06) for the reported WSL2
-failure. Real acceptance is pending. Check the effective mode printed at startup and in settings
+The [0.4.2 acceptance report](docs/releases/0.4.2-live-acceptance.md) records the native Linux/secure
+CLI pass, the reassessed WSL2/file result and a separate owner-reported UI success. It does not
+establish UI coverage for every platform and storage combination.
+Check the effective mode printed at startup and in settings
 when launching with a storage flag. Without a flag, the launch banner points to the chooser.
 
 ```bash

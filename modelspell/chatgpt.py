@@ -1386,7 +1386,7 @@ class ChatGPTAccounts:
     """Caller-owned manager for ChatGPT registrations of one application (§4.2).
 
     app_name is the visible calling application; state_dir is its private configuration directory.
-    The secure default uses Linux Secret Service. File mode uses owner-only plaintext files.
+    Fresh state defaults to owner-only plaintext files. Secure mode uses Linux Secret Service.
     Session mode keeps credentials in memory until close. Each caller owns its account manager.
     """
 

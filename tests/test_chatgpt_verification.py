@@ -497,6 +497,46 @@ def test_all_preflight(trial, chatgpt_fake, fake_keyring):
     assert not chatgpt_fake.requests
 
 
+@pytest.mark.parametrize("storage", ["file", "secure"])
+def test_logout_child_failure_preserves_restart_results(trial, monkeypatch, storage):
+    cli, _, run = trial
+
+    def run_phase(phase, directory, storage, state):
+        if phase == "login":
+            state["id"] = "synthetic"
+        elif phase == "exercise":
+            state["steps"].update(login_restart="passed", model_restart="passed", remote_revocation="passed")
+        else:
+            raise cli.TrialOutcome("failed", "child_failed")
+        return state
+
+    monkeypatch.setattr(cli, "check_secure_storage", lambda: None)
+    monkeypatch.setattr(cli, "run_phase", run_phase)
+    code, rows, _ = run(*ALL, storage)
+    steps = rows[-1]["steps"]
+    assert code == 1 and steps["logout_restart"] == "failed"
+    assert steps["login_restart"] == steps["model_restart"] == steps["remote_revocation"] == "passed"
+
+
+def test_partial_stream_failure_is_not_provider_block(trial, monkeypatch):
+    cli, _, _ = trial
+
+    def interrupted(endpoint, model, prompt, on_text):
+        on_text("partial")
+        raise cli.ChatGPTRequestError(reason="temporarily_unavailable", partial=object())
+
+    monkeypatch.setattr(cli, "complete", interrupted)
+    monkeypatch.setattr(cli, "stop_exercise", lambda *_: {"stop": "completed_before_cancel"})
+    monkeypatch.setattr(cli, "tool_round_trip", lambda *_: {"json_ok": True, "second_turn_clean": True})
+    steps = {}
+    assert cli.exercise_models(None, ["test-model"], steps) == {"test-model": "failed"}
+    assert steps["stream"] == steps["subscription_inference"] == "failed"
+    assert cli.safe_error(cli.ChatGPTRequestError(reason="temporarily_unavailable"))[0] == "blocked"
+    cancelled = cli.Cancelled("stopped")
+    cancelled.partial = object()
+    assert cli.safe_error(cancelled)[0] == "blocked"
+
+
 def _offline_phase(base, store, handoff, fault, phase, directory, storage, state, pipe):
     from chatgpt_fake import FakeKeyring, install_keyring
     from examples import chatgpt_plan as cli
