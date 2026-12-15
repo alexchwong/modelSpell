@@ -630,19 +630,9 @@ not additional publication requirements. Test routing functionality within offli
 Its historical named gate and triage reports are not required by the release workflow.
 Do not fabricate reports to represent live tests performed outside that harness.
 
-#### Owner-confirmed live acceptance — 0.4.2
-
-**December 14, 2026 — WSL2, file storage, ChatGPT subscription.** After manual browser
-sign-in, the owner ran `--verify-all` through the public API. Discovery and inference succeeded
-with `gpt-6.3-astra`. R1–R7 passed: streaming, cancellation, tool continuation, login and model
-restoration after restart, persistent logout and API-confirmed remote revocation.
-
-The original summary was **blocked** (7 passed, 1 blocked, 2 not run). R8 (`both_families`)
-required a separate ID containing `codex`. [GPT-6.3 Astra](https://openai.com/index/introducing-gpt-6-3-astra/)
-is available in both ChatGPT and Codex; the ID alone cannot establish product coverage.
-The observed completion satisfies revised R8 without a rerun. No second distinct model was
-verified. Native Linux (R9) and secure storage (R10) were not run. No functionality failure
-was observed. Reuse this evidence only for the same shipped library payload.
+Archive owner-confirmed live results in versioned reports under [`docs/releases/`](docs/releases/).
+See the [0.4.2 live acceptance report](docs/releases/0.4.2-live-acceptance.md) for the WSL2/file
+and native Linux/secure ChatGPT subscription runs.
 
 ### PR-based release
 
