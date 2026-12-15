@@ -17,7 +17,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
-from ._cancel import _Watch
+from ._cancel import _Watch, _call_until
 from .errors import (AuthError, BackendError, ConnectError, ModelSpellError,
                      RequestTimeout, ResponseFormatError)
 
@@ -41,15 +41,23 @@ class Call:
     model: str | None = None
     route: str | None = None  # "responses" | "lmstudio_native" | None
     idle_timeout: float | None = None  # streaming: longest wait between data events (comments do not count)
+    secrets: tuple[str, ...] = field(default=(), repr=False)  # 0.4.2: other values to redact (OAuth)
 
     def redact(self, text: Any) -> str:
         text = str(text)
-        return text.replace(self.key, "***") if self.key else text
+        for secret in sorted({s for s in (self.key, *self.secrets) if s}, key=len, reverse=True):
+            text = text.replace(secret, "***")
+        return text
 
     def error(self, cls: type[ModelSpellError], message: str, *, limit: int = 1000,
               body: Any = None, **kw: Any) -> ModelSpellError:
         if body is not None:
             kw["body"] = self.redact(body)[:limit]  # redact first, truncate second
+        if self.route in ("chatgpt_auth", "chatgpt_plan"):
+            for name in ("code", "param", "request_id"):
+                value = kw.get(name)
+                if isinstance(value, str) and self.redact(value) != value:
+                    kw[name] = None
         return cls(self.redact(message), **kw)
 
 
@@ -62,7 +70,12 @@ def _watched_connection(watch: _Watch, address, timeout=socket._GLOBAL_DEFAULT_T
     host, port = address
     wait = None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
     err: OSError | None = None
-    for af, socktype, proto, _, sa in socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM):
+
+    def resolve():
+        return socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+
+    addresses = resolve() if watch.deadline is None else _call_until(watch.deadline, resolve)
+    for af, socktype, proto, _, sa in addresses:
         sock = socket.socket(af, socktype, proto)
         dup = None
         try:
@@ -147,9 +160,17 @@ class _WatchedHandlerMixin:
         self._watch = watch
 
     def do_open(self, http_class, req, **kwargs):
-        cls = (_WatchedHTTPSConnection if issubclass(http_class, http.client.HTTPSConnection)
-               else _WatchedHTTPConnection)
-        return super().do_open(functools.partial(cls, watch=self._watch), req, **kwargs)
+        https = issubclass(http_class, http.client.HTTPSConnection)
+        cls = _WatchedHTTPSConnection if https else _WatchedHTTPConnection
+
+        def connection(*args, **options):
+            create = functools.partial(cls, *args, watch=self._watch, **options)
+            # Older urllib versions leave TLS context creation to HTTPSConnection.
+            if https and self._watch.deadline is not None and options.get("context") is None:
+                return _call_until(self._watch.deadline, create)
+            return create()
+
+        return super().do_open(connection, req, **kwargs)
 
 
 class _WatchedHTTPHandler(_WatchedHandlerMixin, urllib.request.HTTPHandler):
@@ -168,12 +189,18 @@ def _request(call: Call, headers: dict[str, str], data: bytes | None, extra_head
     hdrs.update(extra_headers or {})
     req = urllib.request.Request(call.url, data=data, headers=hdrs,
                                  method="POST" if data is not None else "GET")
-    if watch is None:  # discovery (MS-6): 0.2.1's opener
-        opener = urllib.request.build_opener(_NoRedirectHandler())  # includes ProxyHandler
-    else:  # build_opener omits its default HTTP(S) handlers when subclasses are given
-        opener = urllib.request.build_opener(_NoRedirectHandler(), _WatchedHTTPHandler(watch),
-                                             _WatchedHTTPSHandler(watch))
+    def watched_opener():
+        # Newer urllib versions load TLS roots when creating the HTTPS handler.
+        return urllib.request.build_opener(_NoRedirectHandler(), _WatchedHTTPHandler(watch),
+                                           _WatchedHTTPSHandler(watch))
+
     try:
+        if watch is None:  # discovery (MS-6): 0.2.1's opener
+            opener = urllib.request.build_opener(_NoRedirectHandler())  # includes ProxyHandler
+        elif watch.deadline is not None:
+            opener = _call_until(watch.deadline, watched_opener)
+        else:
+            opener = watched_opener()
         return opener.open(req, timeout=call.timeout)
     except urllib.error.HTTPError as exc:
         raise _http_error(call, exc) from None
@@ -195,10 +222,15 @@ def _http_error(call: Call, exc: urllib.error.HTTPError) -> ModelSpellError:
         body = ""
     finally:
         exc.close()
+    if call.route in ("chatgpt_plan", "chatgpt_auth") and not 300 <= code < 400:  # 0.4.2 §6.5, §6.6
+        from ._routes import chatgpt_plan
+        return chatgpt_plan.http_error(call, code, body, exc.headers)
     if 300 <= code < 400:
         location = (exc.headers.get("Location") if exc.headers else None) or "<no Location header>"
         msg = (f"endpoint redirected (HTTP {code}) from {call.url} to {location}; "
                "redirects are not followed — set base_url to the final URL")
+        if call.route in ("chatgpt_plan", "chatgpt_auth"):  # fixed destinations: never suggest another URL
+            msg = f"endpoint redirected (HTTP {code}) from {call.url}; redirects are not followed"
         return call.error(BackendError, msg, status=code, body=body)
     if code in (401, 403):
         error = call.error(AuthError, f"authentication failed (HTTP {code}) for {call.url}: "

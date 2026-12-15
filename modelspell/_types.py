@@ -5,24 +5,31 @@ import os
 from dataclasses import dataclass, field
 from typing import Literal, Mapping
 
+from . import _plan
 from .errors import ConfigError
 
-KINDS = ("lmstudio", "openrouter", "openai_compat")
+KINDS = ("lmstudio", "openrouter", "openai_compat", "chatgpt_plan")
 ROLES = ("system", "user", "assistant")
 _DEFAULT_URL = {"lmstudio": "http://localhost:1234/v1", "openrouter": "https://openrouter.ai/api/v1"}
 
 
 @dataclass(frozen=True)
 class Endpoint:
-    kind: Literal["lmstudio", "openrouter", "openai_compat"]
+    kind: Literal["lmstudio", "openrouter", "openai_compat", "chatgpt_plan"]
     base_url: str | None = None
     api_key: str | None = None
     api_key_env: str | None = None
     headers: Mapping[str, str] | None = field(default=None, hash=False)
+    profile: _plan.ChatGPTProfile | None = None  # 0.4.2: chatgpt_plan only
 
     def __post_init__(self) -> None:
         if self.kind not in KINDS:
             raise ConfigError(f"kind must be one of {KINDS}, got {self.kind!r}")
+        if self.kind == "chatgpt_plan":
+            self._check_plan()
+            return
+        if self.profile is not None:
+            raise ConfigError("profile is only valid with kind='chatgpt_plan'")
         url = self.base_url
         if url is None:
             if self.kind == "openai_compat":
@@ -39,12 +46,26 @@ class Endpoint:
                 raise ConfigError("set the key through api_key, not headers['Authorization']")
             object.__setattr__(self, "headers", headers)
 
+    def _check_plan(self) -> None:
+        """0.4.2 §4.1: a fixed destination, credentials only from a genuine profile."""
+        if not _plan.is_profile(self.profile):
+            raise ConfigError("chatgpt_plan requires a ChatGPTProfile from modelspell.chatgpt.ChatGPTAccounts")
+        if self.api_key is not None or self.api_key_env is not None or self.headers is not None:
+            raise ConfigError("chatgpt_plan takes no api_key, api_key_env or headers; its profile supplies credentials")
+        if self.base_url is not None and self.base_url not in (_plan.API_BASE, _plan.API_BASE + "/"):
+            raise ConfigError(f"chatgpt_plan base_url must be omitted or exactly {_plan.API_BASE}")
+        object.__setattr__(self, "base_url", _plan.API_BASE)
+
     def __repr__(self) -> str:
+        if self.kind == "chatgpt_plan":
+            return f"Endpoint(kind='chatgpt_plan', base_url={self.base_url!r}, profile={self.profile!r})"
         key = "'***'" if self.api_key else "None"
         return (f"Endpoint(kind={self.kind!r}, base_url={self.base_url!r}, api_key={key}, "
                 f"api_key_env={self.api_key_env!r}, headers={self.headers!r})")
 
     def _resolve_key(self) -> str | None:
+        if self.kind == "chatgpt_plan":
+            return None  # never an API key or environment variable on this route
         if isinstance(self.api_key, str) and self.api_key.strip():
             return self.api_key.strip()
         if self.api_key_env:

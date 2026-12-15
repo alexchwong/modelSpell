@@ -21,6 +21,24 @@ grep -cF "$OPENROUTER_API_KEY" tests/fixtures/chat/<case>.sse   # must print 0
 
 Check every captured file for the key before committing it. Add a row below with backend, version and date.
 
+## ChatGPT plan (0.4.2, 11 Dec 2026)
+
+All ChatGPT plan data is synthetic and generated at test time by `tests/chatgpt_fake.py`: RSA signing
+keys, ID tokens, invented subjects (`user-1`, `user-a`), emails (`person@example.test`), client IDs
+(`oaiapp_synthetic…`), model slugs (`gpt-test`) and scripted SSE events shaped after OpenAI's
+documentation for the Sign in with ChatGPT open-source flow (retrieved 9–11 Dec 2026). Nothing was
+captured from a live account; no file under `fixtures/` was added. Live acceptance L01–L06 has not
+run against a qualifying candidate. The owner reported a partial WSL2 attempt on 0.4.2 that reached
+browser consent, then failed with `identity_invalid` in session mode. The CLI and UI also encountered
+secure-storage blockers. Catalog, inference and secure persistence were unobserved. Record Linux and
+WSL2 qualification separately when the owner authorizes those runs.
+
+The v3.1 cases generate tokens with specified issued-at or not-before leads and a separately
+controlled synthetic service Date. The installed-wheel sign-in and consuming rotation cases use
+a real +8-second issued-at lead and measure the five-second recovery with the monotonic clock.
+Controlled UTC steps and refusal cases run without modifying the host clock. Chromium intercepts
+external navigation and delivers the synthetic callback to the real local listener.
+
 ## Coverage
 
 | File | Class | Case | Why synthetic |

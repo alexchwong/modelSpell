@@ -14,10 +14,10 @@ from typing import Any, Callable, Literal, Mapping, Sequence
 
 from . import _http
 from ._cancel import CancelHandle, _Watch
-from ._complete import (_Retry, _check_kind_reasoning, _check_on_retry, _check_retry_limits, _check_settings,
-                        _dispatch, _message, _model_arg)
+from ._complete import (_Retry, _check_kind_reasoning, _check_on_retry, _check_plan_retries, _check_retry_limits,
+                        _check_settings, _dispatch, _message, _model_arg, _plan_dispatch)
 from ._json import FrozenMap, JSONValueError, canon, dumps, freeze
-from ._routes import Acc, lmstudio_native, responses
+from ._routes import Acc, chatgpt_plan, lmstudio_native, responses
 from ._sse import iter_sse
 from ._timing import _COMPLETION_TIMEOUT, _MAX_RETRY_WAIT, _check_timeout
 from ._types import Endpoint, Message, ModelInfo, Result, RetryEvent
@@ -217,11 +217,12 @@ def _check_tool_request(kind: Any, reasoning: Any, settings: Mapping[str, Any], 
     tools = _check_tools(tools)
     policy = _tool_provider(kind, provider)
     _check_retry_limits(rate_limit_retries, max_retry_wait)
+    _check_plan_retries(kind, rate_limit_retries)
     return route, tools, policy
 
 
 def check_tool_request(
-    kind: Literal["lmstudio", "openrouter", "openai_compat"],
+    kind: Literal["lmstudio", "openrouter", "openai_compat", "chatgpt_plan"],
     *,
     tools: Sequence[ToolDefinition],
     reasoning: Literal["off", "low", "medium", "high"] | None = None,
@@ -274,8 +275,11 @@ def _norm_url(url: str) -> str:
 
 def _identity(endpoint: Endpoint, model_id: str, transport: str, reasoning: Any,
               policy: FrozenMap | None) -> FrozenMap:
-    return FrozenMap({"kind": endpoint.kind, "base_url": _norm_url(endpoint.base_url), "model": model_id,
-                      "transport": transport, "reasoning": reasoning, "provider": policy})
+    identity = {"kind": endpoint.kind, "base_url": _norm_url(endpoint.base_url), "model": model_id,
+                "transport": transport, "reasoning": reasoning, "provider": policy}
+    if endpoint.kind == "chatgpt_plan":  # 0.4.2 §6.4: manager, registration, identity and session generation
+        identity["binding"] = endpoint.profile._binding
+    return FrozenMap(identity)
 
 
 def _check_turn(turn: ToolTurn, identity: FrozenMap, pos: int) -> None:
@@ -286,6 +290,9 @@ def _check_turn(turn: ToolTurn, identity: FrozenMap, pos: int) -> None:
     theirs = turn._identity
     for key in identity:
         if canon(theirs.get(key)) != canon(identity[key]):
+            if key == "binding":
+                raise ConfigError(f"input[{pos}]: ToolTurn came from a different ChatGPT account session; "
+                                  "replay needs the same profile and session generation")
             raise ConfigError(f"input[{pos}]: ToolTurn came from a different route ({key} differs); "
                               "replay needs the same kind, base URL, model, transport, reasoning and provider")
 
@@ -384,6 +391,16 @@ def complete_with_tools(
     module = route.module
     identity = _identity(endpoint, model_id, module.TRANSPORT, reasoning, policy)
     entries = _entries(input, identity)
+    if endpoint.kind == "chatgpt_plan":
+        body = chatgpt_plan.build_tool_body(entries, model_id, reasoning=reasoning, tools=tools)
+        names = frozenset(t.name for t in tools)
+
+        def plan_parse(call, response, acc: Acc, watch: _Watch) -> ToolTurn:
+            result, items = chatgpt_plan.parse_tool_stream(iter_sse(call, response, watch), acc, call, response, names)
+            return ToolTurn._make(result, _freeze_replay(call, items), identity)
+
+        return _plan_dispatch(endpoint, model_id, dumps(body).encode("utf-8"), cancel=cancel, timeout=timeout,
+                              idle_timeout=None, on_text=on_text, on_reasoning=on_reasoning, parse=plan_parse)
     key = endpoint._resolve_key()
     if endpoint.kind == "openrouter" and not key:
         raise AuthError(f"no API key: set api_key or the {endpoint.api_key_env} environment variable")

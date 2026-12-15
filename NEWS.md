@@ -1,5 +1,17 @@
 # NEWS
 
+## 0.4.2
+
+- ChatGPT reauthorization can recover file or secure storage after an interrupted sign-in leaves an uncommitted credential.
+
+- ChatGPT reauthorization detects removed credentials, and retrying an unlocked vault restores the saved connection.
+
+- Fresh ChatGPT logins default to file storage. Secure mode requires Linux Secret Service and refuses malformed credentials before renewal.
+
+- ChatGPT file storage remembers login without Secret Service. The developer UI restores the saved account and model.
+
+- Added optional ChatGPT subscription access, account-scoped credentials, in-page storage selection, and bounded rechecks for premature identity tokens.
+
 ## 0.4.1
 
 - `complete()` adds optional `idle_timeout` for streams stalled on keep-alives; `check_completion()` validates it offline.

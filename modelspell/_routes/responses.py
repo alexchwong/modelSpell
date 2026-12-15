@@ -235,29 +235,30 @@ def _track(call, streamed: dict, index: int, item_id) -> dict:
 def _reconcile(call, streamed: dict, done_items: dict, final: dict) -> list:
     """The canonical output list: the terminal output, checked against the streamed call items."""
     output = final.get("output")
-    if isinstance(output, list) and output:
-        for index, entry in streamed.items():
+    has_terminal_output = isinstance(output, list) and bool(output)
+    for index, entry in streamed.items():
+        if has_terminal_output:
             item = output[index] if index < len(output) else None
-            if not isinstance(item, dict) or item.get("type") != "function_call":
-                raise _bad(call, f"streamed call item {index} is not in the terminal output")
-            if entry["id"] is not None and item.get("id") not in (None, entry["id"]):
-                raise _bad(call, f"call item {index} id differs from the stream")
-            for source in (entry["added"], entry["done"]):
-                if isinstance(source, dict):
-                    for key in ("call_id", "name"):
-                        if source.get(key) not in (None, "") and source.get(key) != item.get(key):
-                            raise _bad(call, f"call item {index} {key} differs from the stream")
-            if isinstance(entry["done"], dict) and entry["done"].get("arguments") not in (None, item.get("arguments")):
-                raise _bad(call, f"call item {index} arguments differ from the stream")
-            if entry["args_done"] is not None and entry["args_done"] != item.get("arguments"):
-                raise _bad(call, f"call item {index} arguments differ from the stream")
-            if entry["deltas"] and "".join(entry["deltas"]) != item.get("arguments"):
-                raise _bad(call, f"call item {index} arguments differ from the streamed fragments")
-        return output
-    for index, entry in streamed.items():  # no terminal output: every call item must have finished
-        if entry["done"] is None:
-            raise _bad(call, f"stream ended mid-call (output item {index})")
-    return [done_items[i] for i in sorted(done_items)]
+        else:
+            if entry["done"] is None:
+                raise _bad(call, f"stream ended mid-call (output item {index})")
+            item = done_items.get(index)
+        if not isinstance(item, dict) or item.get("type") != "function_call":
+            raise _bad(call, f"streamed call item {index} is not in the terminal output")
+        if entry["id"] is not None and item.get("id") not in (None, entry["id"]):
+            raise _bad(call, f"call item {index} id differs from the stream")
+        for source in (entry["added"], entry["done"]):
+            if isinstance(source, dict):
+                for key in ("call_id", "name"):
+                    if source.get(key) not in (None, "") and source.get(key) != item.get(key):
+                        raise _bad(call, f"call item {index} {key} differs from the stream")
+        if isinstance(entry["done"], dict) and entry["done"].get("arguments") not in (None, item.get("arguments")):
+            raise _bad(call, f"call item {index} arguments differ from the stream")
+        if entry["args_done"] is not None and entry["args_done"] != item.get("arguments"):
+            raise _bad(call, f"call item {index} arguments differ from the stream")
+        if entry["deltas"] and "".join(entry["deltas"]) != item.get("arguments"):
+            raise _bad(call, f"call item {index} arguments differ from the streamed fragments")
+    return output if has_terminal_output else [done_items[i] for i in sorted(done_items)]
 
 
 def parse_tool_stream(events, acc: Acc, call, *, kind):

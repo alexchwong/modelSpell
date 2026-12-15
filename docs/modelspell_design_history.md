@@ -269,3 +269,62 @@ Keep the socket timeout and its default unchanged. Add an opt-in check for strea
 completions because keep-alive comments can keep a stalled socket open. The check runs when
 the parser receives a non-data line; it is not a deadline that interrupts a blocked read.
 See [spec v9 §9.4](modelspell_v1_spec_v9.md#94-timeout-semantics).
+
+## 0.4.2 — ChatGPT plan endpoint (spec v1.1)
+
+Contract: [`modelspell_0.4.2_chatgpt_plan_spec_v1.1.md`](modelspell_0.4.2_chatgpt_plan_spec_v1.1.md).
+Decisions recorded during implementation, within that spec:
+
+- *One optional module.* `modelspell/chatgpt.py` is the only module that may load the extra's
+  packages, and only inside functions; the profile handle, errors and fixed destinations live in the
+  standard-library `_plan.py` so the base package validates a `chatgpt_plan` Endpoint without the
+  extra. K5 was narrowed to say exactly that rather than deleted.
+- *oauthlib's role.* It builds the authorization URL, PKCE values and token/refresh/revocation
+  bodies. Callback parsing is a narrow local parser (duplicate critical parameters are refused,
+  and no global insecure-transport switch is needed for the loopback URL); token responses are
+  validated locally because oauthlib's scope-change handling depends on a process-wide setting.
+- *Authorization-server HTTP* reuses `_http._request` with a `_Watch`, so redirects are never
+  followed, TLS stays verified and `watch.sent` proves whether a refresh request was written: an
+  unsent refresh is a temporary failure that keeps the session; a sent one without a valid answer is
+  an uncertain renewal that never replays the old token.
+- *Endpoints.* Authorization and token endpoints are the documented constants; discovery supplies
+  only `jwks_uri` and `revocation_endpoint`, accepted only on `https://auth.openai.com`. ID tokens:
+  RS256 only, RSA keys of at least 2048 bits from that JWKS, 5-second leeway.
+- *Secure storage* uses the qualified Secret Service backend's item attributes. The SecretStorage
+  operations refuse locked collections and prompt responses. D-Bus authentication and method
+  replies share the sign-out deadline. Sign-out verifies local deletion separately from remote
+  revocation.
+- *Generations.* Each successful sign-in commits a new generation in metadata after its secret
+  record; sign-out commits `invalidated_through` before deleting. A profile handle is (manager,
+  registration, generation); the replay binding is an HMAC under a per-manager random key, so it
+  reveals no subject or client.
+- *Reconciliation.* Streamed text is keyed by output/content position and checked as a prefix of
+  the terminal part; only the missing remainder is emitted, so each fragment reaches callbacks once.
+  A divergent stream is a format error rather than a guess.
+- *Live evidence.* None in this environment: L01–L06 need the owner's authorized account and
+  hosts. Offline coverage A01–A21 is synthetic.
+
+## ChatGPT login diagnostics and automated verification
+
+- Fixed optional diagnostics preserve the original reason and separate key retrieval, verification, token timing and secure-storage prerequisites. The categories guide recovery without exposing provider data.
+- Malformed nonce and state fail at the existing comparison boundary. A transport error during successor validation after possible refresh consumption reports uncertain renewal immediately, preserving the marker and blocking reuse.
+- Authentication-only and saved verification use the same public account manager. The former stops before model listing. The latter can renew when due, with model requests enabled only by an explicit slug and inference flag.
+- The UI refreshes registration status after a failed attempt and retains the diagnostic. Chromium checks the page behavior on pull requests and devel, where it adds coverage without tying publication to the browser download.
+
+
+## Frictionless ChatGPT authentication v3.1
+
+- D1 keeps the existing ChatGPT extra and introduces an explicit UI choice between session
+  credentials and Secret Service. D2 keeps both managers alive when the user switches draft modes.
+  The saved profile and model change together on Save.
+- D3 permits one full recheck of a newly issued, premature ID token after five monotonic seconds.
+  IAT keeps the required issued-at claim and five-second leeway. Clock steps invalidate stale
+  advice. Validation uses fresh UTC, and the access expiry retains the original wall and elapsed
+  limits. Renewal holds its per-registration lock and preserves the uncertainty marker on failure.
+- Installed-wheel sign-in and rotating renewal both exercise a real wait offline with signed
+  synthetic tokens. [Approved v3.1 spec](https://github.com/alexchwong/modelSpell/blob/dd2f91ef50497b31a7916f5755a67e64f1d89986/docs/modelSpell_chatgpt_frictionless_auth_v3.1.md.txt)
+
+
+## Persistent ChatGPT login
+
+`modelSpell/chatgpt-persistence v2` adds a file store to the existing account manager. It keeps credentials and connection preferences separate. The public API supplies storage choices and recovery actions to the developer UI and trial CLI. See the [persistence amendment](modelspell_chatgpt_login_diagnostics_amendment_v1.md#persistent-login-and-saved-connections).
